@@ -73,23 +73,36 @@ PLUGIN_MODULES = _write_plugin_index()
 # ---------------------------------------------------------------------------
 # Hidden imports / data
 # ---------------------------------------------------------------------------
+IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
+IS_LINUX = sys.platform.startswith("linux")
+
 hiddenimports = []
 hiddenimports += collect_submodules("adapt")
+if IS_WIN:
+    hiddenimports += [
+        # pywin32
+        "win32api", "win32con", "win32evtlog", "win32evtlogutil", "win32service",
+        "win32serviceutil", "win32security", "win32process", "win32event", "win32net",
+        "win32file", "win32pipe", "win32gui", "win32clipboard", "winerror",
+        "pythoncom", "pywintypes", "win32com", "win32com.client",
+        "watchdog.observers.read_directory_changes", "watchdog.observers.winapi",
+        "ctypes.wintypes",
+    ]
+elif IS_MAC:
+    hiddenimports += ["watchdog.observers.fsevents"]
+elif IS_LINUX:
+    hiddenimports += ["watchdog.observers.inotify"]
+
 hiddenimports += [
-    # pywin32
-    "win32api", "win32con", "win32evtlog", "win32evtlogutil", "win32service",
-    "win32serviceutil", "win32security", "win32process", "win32event", "win32net",
-    "win32file", "win32pipe", "win32gui", "win32clipboard", "winerror",
-    "pythoncom", "pywintypes", "win32com", "win32com.client",
     # third party analysis libraries (some are imported lazily by plugins)
     "yara", "frida", "dpkt", "ppdeep", "pefile", "peutils", "psutil",
-    "watchdog", "watchdog.observers", "watchdog.observers.read_directory_changes",
-    "watchdog.observers.winapi", "watchdog.observers.polling", "watchdog.events",
+    "watchdog", "watchdog.observers", "watchdog.observers.polling", "watchdog.events",
     "jinja2", "jinja2.ext", "markupsafe", "yaml",
     "PIL", "PIL.Image", "PIL.ImageGrab", "PIL.ImageChops", "PIL.ImageStat",
     "PySide6.QtCore", "PySide6.QtGui", "PySide6.QtWidgets", "PySide6.QtSvg",
     "PySide6.QtPrintSupport",
-    "sqlite3", "csv", "xml.etree.ElementTree", "ipaddress", "zlib", "ctypes.wintypes",
+    "sqlite3", "csv", "xml.etree.ElementTree", "ipaddress", "zlib",
 ]
 try:  # pySigma is optional (Sigma validation); include it when available
     import sigma  # noqa: F401
@@ -122,13 +135,15 @@ excludes = [
 ]
 
 ICON = RESOURCES / "icons" / "adapt.ico"
-icon_arg = [str(ICON)] if ICON.exists() else None
+icon_arg = [str(ICON)] if (IS_WIN and ICON.exists()) else None
 
 
 # ---------------------------------------------------------------------------
 # Windows version resource
 # ---------------------------------------------------------------------------
 def _version_resource(internal_name: str, description: str):
+    if not IS_WIN:
+        return None
     try:
         from PyInstaller.utils.win32.versioninfo import (
             FixedFileInfo, StringFileInfo, StringStruct, StringTable, VarFileInfo, VarStruct,

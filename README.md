@@ -294,6 +294,21 @@ python -m venv .venv
 powershell -ExecutionPolicy Bypass -File .\build.ps1          # add -Setup -Test -Zip as needed
 ```
 
+### macOS and Linux
+
+Static analysis, correlation, behaviour signatures, rule generation
+(YARA/Sigma/Snort), reporting and the GUI can also be built and run on macOS
+and Linux (Python 3.11–3.13). Windows-only dynamic monitors (Windows Sandbox,
+Registry, Sysmon/Event Logs, Job Objects) are automatically skipped.
+
+```bash
+python3 build.py --setup --archive
+```
+
+This builds `dist/ADAPT-<os>-<arch>/` (`ADAPT` + `adapt-cli`) and a
+`.tar.gz` archive. On Linux, `Dockerfile.linux` can also be used to build the
+Linux bundle inside Docker.
+
 ### Benign test samples
 
 `tests\make_test_samples.py` creates harmless samples that trigger typical
