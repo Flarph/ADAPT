@@ -56,8 +56,14 @@ def resource(*parts: str) -> Path:
 
 
 def user_data_dir() -> Path:
-    root = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
-    path = Path(root) / APP_DIR_NAME
+    if sys.platform == "win32":
+        root = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        path = Path(root) / APP_DIR_NAME
+    elif sys.platform == "darwin":
+        path = Path.home() / "Library" / "Application Support" / APP_DIR_NAME
+    else:
+        root = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+        path = Path(root) / APP_DIR_NAME
     try:
         path.mkdir(parents=True, exist_ok=True)
     except OSError:

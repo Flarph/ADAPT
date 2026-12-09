@@ -11,7 +11,7 @@
 PySide6-Essentials>=6.6,<7          # tested 6.12.1
 
 # --- Windows integration / monitoring ----------------------------------------
-pywin32>=306                        # tested 312  (event log, services, COM, tokens)
+pywin32>=306; sys_platform == "win32"  # tested 312  (event log, services, COM, tokens)
 psutil>=5.9                         # tested 7.2.2 (process tree, connections)
 watchdog>=4.0                       # tested 7.1.1 (filesystem monitor)
 Pillow>=10.0                        # tested 13.0.0 (screenshots)
