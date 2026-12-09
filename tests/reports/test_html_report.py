@@ -29,7 +29,8 @@ from adapt.plugins.reports import html_report as hr  # noqa: E402
 from adapt.plugins.reports._html_view import ReportView  # noqa: E402
 from adapt.plugins.reports.html_report import HtmlReport  # noqa: E402
 
-SECTION_IDS = [sid for sid, _title in hr.SECTIONS]
+#: sections every report has (the ones in SECTION_CONDITIONS only appear when they apply)
+SECTION_IDS = [sid for sid, _title in hr.SECTIONS if sid not in hr.SECTION_CONDITIONS]
 FOREIGN_TAGS = ("svg", "iframe", "object", "embed", "form", "base", "link", "textarea", "template", "math", "frame")
 
 

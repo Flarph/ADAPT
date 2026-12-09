@@ -113,6 +113,12 @@ def to_plain(obj: Any) -> Any:
     return _to_jsonable(obj)
 
 
+def plain_bundle(report: Any) -> dict:
+    """``report.bundle`` as a dict - ``{}`` for a single-file sample or a damaged value (SampleBundle or dict)."""
+    value = to_plain(getattr(report, "bundle", None))
+    return value if isinstance(value, dict) else {}
+
+
 def pretty_json(obj: Any, max_chars: int = 200000) -> str:
     try:
         text = json.dumps(to_plain(obj), indent=2, ensure_ascii=False, default=str, sort_keys=False)

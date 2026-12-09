@@ -32,13 +32,14 @@ class AnalysisOptions:
     exit_grace_seconds: int = 5          # stop early this long after every sample process exited
     kill_after: bool = True              # terminate the process tree at the end
     arguments: str = ""                  # command line arguments for the sample
-    execution_method: str = "auto"       # auto | direct | shell | rundll32 | regsvr32 | powershell | wscript | cscript | mshta | cmd
+    execution_method: str = "auto"       # auto | direct | shell | rundll32 | regsvr32 | dotnet | mount | ... (see executor.METHODS)
     dll_export: str = ""                 # export to call for DLLs
     allow_physical_host: bool = False    # permit dynamic analysis outside a VM (dangerous)
     vm_mode: str = ""                    # disposable VM: "" = setting vm.mode | auto | always | never
     rule_types: list[str] = field(default_factory=lambda: ["yara", "sigma", "snort"])
     output_dir: str = ""
     profile: str = "full"                # quick | standard | full (informational)
+    entry: str = ""                      # multi-file samples: file to launch (relative path); "" = choose automatically
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -60,6 +61,11 @@ class ExecutionInfo:
     monitor_end: float = 0.0
     exit_reason: str = ""                # timeout | all_exited | cancelled | launch_failed
     error: str = ""
+    method_reason: str = ""              # why the launch method was chosen
+    notes: list[str] = field(default_factory=list)   # caveats of the launch plan
+    entry: str = ""                      # multi-file samples: relative path of the launched file
+    container: str = ""                  # disk images: where the image was mounted (e.g. "E:\\")
+    staging_dir: str = ""                # folder of this run's staged files (the entry may be in a sub-folder)
 
     def to_dict(self) -> dict:
         data = asdict(self)
@@ -74,12 +80,12 @@ class AnalysisContext:
     def __init__(self, *, report: AnalysisReport, config: Config, options: AnalysisOptions,
                  output_dir: Path, environment: EnvironmentInfo, tools: ToolLocator,
                  bus: Optional[EventBus] = None, cancel: Optional[CancelToken] = None,
-                 sample_index: int = 0, sample_count: int = 1):
+                 sample_index: int = 0, sample_count: int = 1, artifacts_dir: Optional[Path] = None):
         self.report = report
         self.config = config
         self.options = options
         self.output_dir = Path(output_dir)
-        self.artifacts_dir = self.output_dir / "artifacts"
+        self.artifacts_dir = Path(artifacts_dir) if artifacts_dir else self.output_dir / "artifacts"
         self.rules_dir = self.output_dir / "rules"
         self.environment = environment
         self.tools = tools

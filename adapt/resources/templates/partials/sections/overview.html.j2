@@ -2,6 +2,7 @@
 {% set s = r.sample %}
 {% set verdict = r.verdict|verdict_cls %}
 {% set net = v.network() %}
+{% set bundle = v.bundle() %}
 <div class="cards">
 <div class="card"><div class="label">Verdict</div><div class="big"><span class="badge big verdict-{{ verdict }}">{{ verdict }}</span></div>
 <div class="label" style="margin-top:6px">Score</div><div><span class="big">{{ r.score|score_pct }}</span> / 100</div>
@@ -30,7 +31,10 @@
 <div class="grid2">
 <div>
 <h3>Sample</h3>
-{{ m.kv_rows([("Name", s.name), ("Original path", s.path), ("Size", (s.size|hsize ~ " (" ~ s.size ~ " bytes)") if s.size else ""),
+{% if bundle %}
+<p class="notice">Multi-file sample <strong>{{ bundle.name }}</strong>: {{ bundle.file_count }} file{{ "s" if bundle.file_count != 1 }} analysed together. {% if bundle.launched %}The entry file below was started with every other file next to it{% else %}The entry file below is the one that is started (with every other file next to it) when the sample is executed{% endif %} - see <a href="#sample_files">Sample files</a>.</p>
+{% endif %}
+{{ m.kv_rows([("Entry file" if bundle else "Name", s.name), ("Original path", s.path), ("Size", (s.size|hsize ~ " (" ~ s.size ~ " bytes)") if s.size else ""),
   ("File type", s.file_type), ("Category", s.category), ("MIME type", s.mime), ("Extension", s.extension),
   ("Staged copy", s.staged_path)]) }}
 <h3>Hashes</h3>
@@ -53,9 +57,10 @@
 {% endif %}
 <h3>Execution</h3>
 {% set ex = v.execution() %}
+{% if ex.skipped %}<p class="muted">Dynamic analysis was skipped: {{ ex.skipped }}</p>
+{% endif %}
 {% if ex.rows %}{{ m.kv_rows(ex.rows) }}
-{% elif ex.skipped %}<p class="muted">Dynamic analysis was skipped: {{ ex.skipped }}</p>
-{% else %}<p class="muted">The sample was not executed (static analysis only).</p>
+{% elif not ex.skipped %}<p class="muted">The sample was not executed (static analysis only).</p>
 {% endif %}
 </div>
 <div>

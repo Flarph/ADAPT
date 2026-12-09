@@ -12,4 +12,4 @@ __version__ = "1.0.0"
 APP_NAME = "ADAPT"
 APP_FULL_NAME = "ADAPT - Automated Dynamic Analysis & Profiling Toolkit"
 # Bump when the structure of report.json changes in a non-backwards compatible way.
-REPORT_FORMAT_VERSION = "1.0"
+REPORT_FORMAT_VERSION = "1.1"   # 1.1: optional "bundle" (multi-file samples)

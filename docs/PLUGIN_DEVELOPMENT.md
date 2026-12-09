@@ -11,6 +11,7 @@ files** and **external tool definitions**, and none of these need a rebuild.
 | Behaviour signatures | `signatures\*.yaml` | YAML |
 | YARA rules for scanning samples | `yara_rules\*.yar` / `*.yara` | YARA |
 | External command-line tools | `tools.d\*.json` / `*.yaml` | JSON/YAML |
+| Launch methods (how a file type is started) | `plugins\*.py` calling `adapt.core.executor.register_method()` (section 9) | Python |
 | Configuration overrides | `config.yaml` | YAML |
 
 Built-in plugins live in `adapt/plugins/<category>/`. When you run from source,
@@ -138,7 +139,8 @@ class MyAnalyzer(StaticAnalyzer):
 | Attribute / method | Meaning |
 |---|---|
 | `ctx.report` | `AnalysisReport`, the normalised result (see §3) |
-| `ctx.sample` | `Sample` (path, name, size, md5/sha1/sha256, file_type, category, extension, staged_path) |
+| `ctx.sample` | `Sample` (path, name, size, md5/sha1/sha256, file_type, category, extension, staged_path). For a multi-file sample this is the entry file, the one that is launched |
+| `ctx.report.bundle` | `SampleBundle` with every file of a multi-file sample; `None` for a single file (see §4 and §10) |
 | `ctx.sample_path` | original path of the sample (never execute this one; dynamic analysis uses `ctx.sample.staged_path`) |
 | `ctx.file_data()` | sample bytes (cached, capped at `general.max_static_read_mb`) |
 | `ctx.config` | `Config` snapshot for this run (`get("dotted.key", default)`) |
@@ -150,7 +152,7 @@ class MyAnalyzer(StaticAnalyzer):
 | `ctx.output_dir`, `ctx.artifacts_dir`, `ctx.rules_dir` | output folders of this sample |
 | `ctx.artifact_path(*parts)` / `ctx.artifact_dir(*parts)` | path inside `artifacts/` (parents are created) |
 | `ctx.add_artifact(kind, path, description, compute_hash=False)` | register an output file (kinds: `pcap`, `dropped_file`, `memory_dump`, `screenshot`, `ghidra`, `log`, `report`, `rules`, `other`) |
-| `ctx.execution` | `ExecutionInfo` (root_pid, launch_time, end_time, monitor_start/end, method, command_line, exit_reason) |
+| `ctx.execution` | `ExecutionInfo` (method, method_reason, notes, command_line, argv, cwd, staged_path, staging_dir, entry, container, root_pid, launch_time, end_time, monitor_start/end, exit_reason) |
 | `ctx.tracker` | `ProcessTracker` (dynamic phase only) |
 | `ctx.in_window(epoch)` | True if a timestamp falls inside the monitored window |
 | `ctx.cancelled` | True when the user pressed *Stop*; long loops must check it |
@@ -230,12 +232,13 @@ rules and reports can be regenerated later from a saved `report.json`. Data in
 | `capa` | `version, capabilities[{name, namespace, attack[], mbc[], matches}], attack[] (technique ids), attack_details[], mbc[], mbc_details[], capability_count, format, arch, os, limitations[], path, returncode, duration, artifact` (`artifacts/capa.json`). ATT&CK techniques become findings `STATIC-capa-<Txxxx>` (severity 5). Unsupported samples (non-zero exit) are *skipped* |
 | `floss` | `decoded_strings[], stack_strings[], tight_strings[], static_strings[], language_strings[], counts{decoded, stack, tight, static, language}, language, truncated, path, returncode, duration, artifact` (`artifacts/floss.json`) |
 | `external_tools` | per tool (see section 6) plus `missing[], skipped[], invalid[], tool_dirs[]` |
+| `bundle` | written by the pipeline for a multi-file sample: `files, analysed, plugins[], signatures` (bool) and `members{<relative path>: {file_type, category, sha256, findings[{id, name, severity}], iocs, commands, errors, plugins{name: status}, signatures{name: status}, pe{}}}` for the files other than the entry (`iocs`, `commands` and `errors` are counts). `pe` (PE files only, `bundle.pe_brief()`): `is_dll, dll_name, imports[]` (DLL names), `exports, forwarded_exports, forward_targets[], signed, signers[]`. The complete static results of each file are in `artifacts/bundle_members.json` |
 
 ### `report.dynamic[...]`
 
 | Key | Content |
 |---|---|
-| `execution`, `process_tracker` | written by the pipeline. `process_tracker`: `tree_size`, `job_tracking{enabled, active, attached, seen, missed, missed_by_polling, error, notifications{new, exit, abnormal_exit, empty}}`, `other_processes_started[]`, `adapt_helper_processes[]` (programs ADAPT started itself, such as Frida's `idund.exe`). Each process lists the `sources` that saw it (`job`, `psutil`, `sysmon`, `frida`, ...) |
+| `execution`, `process_tracker` | written by the pipeline. `execution`: `ExecutionInfo.to_dict()` (method, method_reason, notes[], command_line, argv, cwd, staged_path, staging_dir, entry, container, root_pid, launcher, exit_reason, error, and the timestamps with `_iso` copies); when the file could not be started it is `{skipped: true, reason}`, plus `method, method_reason, notes, entry, container` if a launch plan was made. `process_tracker`: `tree_size`, `job_tracking{enabled, active, attached, seen, missed, missed_by_polling, error, notifications{new, exit, abnormal_exit, empty}}`, `other_processes_started[]`, `adapt_helper_processes[]` (programs ADAPT started itself, such as Frida's `idund.exe`). Each process lists the `sources` that saw it (`job`, `psutil`, `sysmon`, `frida`, ...) |
 | `network` | `backend, interface, pcap, packets, flows, errors[], psutil_connections[]` (capped), `dns_cache_new[]`; extras `attribution, published, dns_cache, stats, capture{attempts, stop_method, exit_code, drops}, poller`. Normalised records carry `source` `pcap`, `psutil` or `dnscache` (DNS-cache entries are never attributed). `report.network.pcap_path` / `capture_backend` (`dumpcap`, `tshark`, `pktmon`, `none`); artifact kind `pcap` = `artifacts/network/capture.pcap`. Options: `backend` (auto/dumpcap/tshark/pktmon/none), `interface`, `capture_filter`, `max_pcap_mb` 200, `snaplen`, `max_packets` 200000, `poll_interval` 0.25, `max_connections_log` 2000, `max_flows` 3000, `include_virtual` false, `dns_cache` true |
 | `registry` | before/after snapshot diff (plus an incremental snapshot in `before_terminate` while the tree is alive): `roots[], configured_roots[], keys_before, keys_after, seconds_before, seconds_after, events` (kept), `events_found, noise_events, truncated, truncated_reasons[], snapshots[]` (per-snapshot stats), `diff_counts{}, access_denied, missing_roots[], invalid_roots[], settings{max_depth, max_keys, max_seconds, trust_lastwrite, skip_noise, exclude[]}, errors[]`. Events are `RegistryEvent`s with `source="snapshot"` and `attributed=False` (attributed later by `correlate`, Sysmon or API tracing). Net change only: a value created and deleted during the run is not seen by the diff |
 | `filesystem` | watchdog (`ReadDirectoryChangesW`) watches; raw events are collapsed per path. `events` is an **int** (non-noise events kept), `dropped[{path, copy, size, md5, sha1, sha256, file_type, category, is_executable, superseded}]` (copies in `artifacts/dropped/<name>_<sha8>.infected`, `superseded` = an earlier version of a file that changed again), plus `watched_dirs[], backend, skipped_dirs[], covered_dirs[], ignored_dirs[], allowed_dirs[], raw_events, raw_counts{}, counts{}, noise_events, noise_dropped, dropped_events, ignored_events, late_events, baseline_paths, storms[{path, action, events, counts, noise}], directories[], events_lost_in, adopted_watch_paths[], truncated, seconds, settings{}, errors[]`. Created executables/scripts are registered with the process tracker so processes started from them join the tree |
@@ -247,7 +250,29 @@ rules and reports can be regenerated later from a saved `report.json`. Data in
 | `enhanced_logging` | `changed[], restored[], errors[], already_enabled[], backup_file, stale_backup_restored`. **Admin only** (order 1): temporarily enables PowerShell script-block/module logging, process-creation command lines, audit policies and the `channels` (DNS-Client, TaskScheduler operational logs), and restores the previous settings in `stop()`; a backup file left by an interrupted run is restored at the next start. Options: `scriptblock_logging`, `module_logging`, `process_cmdline`, `audit_policies` (all true), `channels`, `backup_path` |
 | `api_trace` | `engine, launched, root_pid, command_line, processes[{pid, ppid, name, command_line, is_root, instrumented, arch, hooks, origin, detach_reason, crash, exit_hang}], calls_total, calls_stored, calls[{t, pid, tid, api, cat, caller, caller_sys, args, ret}]` (capped by `max_stored_calls`), `summary{api: count}`, `categories{category: count}`, `sleep_requested_ms, sleep_skipped, dropped_per_api{}, dropped_messages, event_counts{}, children[], hook_failures[], stats{pid: {...}}, output{pid: stdout/stderr}, options{}, errors[]`. Categories (option `categories`, empty = all): `process`, `injection`, `file`, `registry`, `network`, `sync`, `service`, `crypto`, `anti_analysis`, `discovery`, `privilege` (AdjustTokenPrivileges / RtlAdjustPrivilege with privilege names), `loading`, `input`, `sleep`. Traces PE samples, and scripts only with `trace_scripts`. Events are also published as normalised records with `source="frida"` (failed DNS lookups carry DNS-style rcodes such as `NXDOMAIN`, `NODATA` or `SERVFAIL`; unknown error codes stay numeric) and IOCs (`mutex`, `service`, `user_agent`, `pipe`) with source `dynamic:api_trace`. If the Frida launch fails: `{launched: false, errors: [...]}` and the default executor starts the sample |
 | `dropped_files` | written by the `dropped_files` post-processor: `[{path, original_path, copy, size, md5, sha1, sha256, file_type, category, is_executable, executed, attributed, yara[]}]`. Only the preserved copy is opened, never the original path |
+| `disk_image` | written by the pipeline when the sample is a disk image (`.iso`, `.img`, `.vhd`, `.vhdx`) that was mounted for the run: `drive, image, entry, entry_reason, files[{path, size, sha256, file_type, category, hidden}], skipped[{path, reason}]`. The entry inside the image is chosen like the entry of a multi-file sample and launched by its own file type; the image is dismounted after the run |
 | `vm` | written by the pipeline when the dynamic phase ran (or should have run) in a disposable VM: `provider, title, mode, networking, memory_mb, guest_dirs[]` plus provider details (Windows Sandbox: `launcher, wsb_cli`), `state` (`done`, `cancelled`, `error`, `refused`, `boot_timeout`, `run_timeout`, `output_limit`, `closed`, `failed`, `unavailable`), `ok, message, hint` (`unavailable` only), `boot_seconds, run_seconds, stopped` (VM closed automatically), `sysmon{installed, message, ...}, defender{requested, disabled, message}, guest{environment{}, summary{}, exit_reason, duration_seconds}, guest_tools{}`, `imported` = `{files_copied, bytes_copied, files_renamed, files_neutralised, paths_cleared, items_dropped, skipped[{path, reason}]}` or `null` when nothing could be imported. `report.meta.host` then describes the VM and `report.meta.analysis_host` the computer that started it. Display helpers: `adapt.core.vm.display.vm_rows()` |
+
+### `report.bundle` (multi-file samples)
+
+`report.bundle` is a `SampleBundle` (`adapt.core.models`) when a folder, a set
+of files or a ZIP archive is analysed as one sample, and `None` otherwise.
+`report.sample` always describes the entry file. `report.json` stores it
+under `bundle`.
+
+| Field | Content |
+|---|---|
+| `name`, `source` | display name; how the files were given: `folder`, `files` or `archive` (`bundle.SOURCE_TITLES`) |
+| `root` | folder the relative paths are based on (for a ZIP archive, where it was unpacked) |
+| `entry`, `entry_reason`, `entry_confident` | relative path of the launched file, why it was chosen, and `false` when the choice is uncertain (the reports then ask the reader to check it) |
+| `files[]` | `BundleFile`: `path` (relative, `/` separators), `size, md5, sha1, sha256, file_type, category, extension, is_entry, hidden` (the original had the hidden attribute), `analysed` (got a static pass of its own), `note` |
+| `file_count`, `total_size`, `sha256` | number of files, their total size, and a digest over the relative path and SHA-256 of every file (the output folder name uses it, or the archive's SHA-256 for a ZIP archive) |
+| `skipped[]` | `{path, reason}` of the files that were left out |
+| `archive` | ZIP archives only: `name, path, size, md5, sha1, sha256, password_used, files` |
+
+`bundle.file(rel)` finds a file by its relative path (case-insensitive) and
+`bundle.entry_file` returns the entry. `report.meta["bundle"]` repeats `name`,
+`file_count`, `entry` and `source`.
 
 ### `report.meta[...]` and `report.timeline` (post-processors)
 
@@ -354,6 +379,18 @@ split rules into several files (the Snort generator returns
 `produces = ["snort2", "snort3"]`) and `render_file()` to add a header such as
 YARA `import` lines.
 
+**Multi-file samples:** a generator runs once on the whole sample (the entry's
+static results plus everything the run observed), so the Sigma and Snort rules
+describe the whole run. A generator that sets the class attribute
+`per_file = True` (the YARA generator does) also runs for each file that got
+a static pass of its own, with that file's context (`report.sample` is the
+file, `report.static` its own results) and the whole sample's verdict and
+score. Those rules get `extra["bundle_file"]` (the relative path) and
+`"bundle file <path>"` in `based_on`, and go into the same files. The files
+are gone when a saved report is processed again (`adapt-cli rules`), so the
+rules generated for them are kept as they were
+(`ctx.shared["bundle_member_rules"]`).
+
 ### Report outputs (per sample folder)
 
 | File | Plugin | Options (`plugins.<name>.*`) |
@@ -392,7 +429,11 @@ indicators are not produced for `pipe`, `service`, `scheduled_task`,
 | `strings` | `strings` | list of `(offset, string, "ascii"/"wide")` |
 | `memory_strings` | `memory` | raw, unfiltered strings recovered from process memory (capped at 50000). Rule generators should prefer the persisted, noise-filtered `report.dynamic["memory"]["interesting_strings"]` |
 | `api_trace` | `api_trace` | `{root_pid, instrumented_pids, detached}`. Frida detaches in `before_terminate`, before the memory/handle monitors run |
-| `launch_plan` | pipeline | `executor.LaunchPlan` (method, argv, cwd, new_console, use_shell_execute) of the current dynamic run |
+| `launch_plan` | pipeline | `executor.LaunchPlan` (method, argv, cwd, new_console, use_shell_execute, reason, warnings, unavailable) of the current dynamic run (see §9) |
+| `staging_dir` | pipeline | folder holding this run's staged copy (a multi-file sample keeps its folder layout there) |
+| `mounted_image`, `watch_paths` | pipeline | disk images: the mounted image file, and the files on its drive that the process tracker also watches |
+| `bundle_members` | pipeline | multi-file samples: `[(relative path, member context)]` of the files that got their own static pass (kept until the rules are generated) |
+| `bundle_member` | pipeline | only in a member context: relative path of the file it analyses |
 | `vm_decision` | pipeline | `adapt.core.vm.VMDecision` (`use, mode, provider, reason, hint`): whether this sample's dynamic phase runs in a disposable VM and why |
 | `html_report` | `html_report` | path of the HTML report |
 
@@ -547,6 +588,7 @@ installed are listed under `missing`; that is not an error, and the plugin is
 
 ```powershell
 .\.venv\Scripts\python.exe -m adapt plugins            # is it discovered? any load errors?
+.\.venv\Scripts\python.exe -m adapt methods            # launch methods, including those plugins add
 .\.venv\Scripts\python.exe -m adapt analyze sample.exe --no-dynamic
 .\.venv\Scripts\python.exe -m adapt rules reports\...\report.json   # regenerate rules
 ```
@@ -629,7 +671,8 @@ class HyperVCheckpointProvider(VMProvider):
 | `untrusted_output` | keep `True` for real VMs: the importer then treats the output as hostile |
 
 `VMJob` gives the provider `run_id`, `exchange_dir`, `in_dir` (read-only for the
-guest: `job.json`, `sample\`, `adapt\` with `adapt-cli.exe` and the drop-in
+guest: `job.json`, `sample\` (every file of a multi-file sample, in its folder
+layout), `adapt\` with `adapt-cli.exe` and the drop-in
 folders, optional `tools\` with Sysmon), `out_dir` (writable: `status.json`,
 `result\`, `done.json`), `adapt_dir` (the host build with `_internal`, which
 the guest needs next to `adapt-cli.exe`), `networking`, `memory_mb`,
@@ -643,3 +686,161 @@ turns off Defender and powers the machine off only inside Windows Sandbox. With
 any other provider, `stop()` has to turn off and revert the VM. The exchange
 format (`adapt/core/vm/exchange.py`) is versioned (`JOB_VERSION`), and both
 sides replace files atomically and enforce size limits when reading.
+
+---
+
+## 9. Launch methods
+
+`adapt/core/executor.py` decides how a sample is started. Making the plan
+never starts anything.
+
+* `METHODS` maps each launch method to a description (`--method` and the GUI
+  *Method* list).
+* `AUTO_METHODS` maps a file category (`adapt.core.filetypes.CATEGORIES`) to
+  the method that `auto`, the default, uses.
+* `Planner.auto()` handles the cases that need more than the category.
+  `dll_auto()` chooses from a DLL's exports: rundll32 with an entry export,
+  regsvr32 (`DllRegisterServer` / `DllInstall`), `control` for Control Panel
+  items, or the .NET loader. `document()` refuses a document when no program
+  in the analysis environment can open it. Screensavers, PowerShell modules
+  and MSI patches are decided there too.
+* `UNSUPPORTED_REASONS` lists the file types that never run on Windows
+  (kernel drivers, ELF, Mach-O). `unsupported_reason()` explains why a file
+  type is not started.
+* `build_launch_plan(staged_path, category, method="auto", arguments="",
+  dll_export="", ...)` returns the `LaunchPlan`. The pipeline calls it for the
+  staged entry file in the environment that runs the sample, which is inside
+  the disposable VM when one is used.
+
+`adapt-cli methods` prints every method and how `auto` launches each file
+type (`--json` for scripts). The HTML report and the GUI show the chosen
+method and the reason on the Overview, under *Execution*.
+
+### Adding a method in a plugin file
+
+`executor.register_method(name, description, builder, categories=())` adds a
+method. The builder receives a `Planner` for the staged file and returns a
+`LaunchPlan`:
+
+```python
+# plugins\autohotkey_launch.py - adds the launch method "autohotkey"
+import os
+
+from adapt.core import executor
+
+AUTOHOTKEY = r"C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe"
+
+
+def _autohotkey(planner: executor.Planner) -> executor.LaunchPlan:
+    if not os.path.isfile(AUTOHOTKEY):
+        return planner.unavailable("autohotkey", "AutoHotkey is not installed in the analysis environment")
+    return planner.plan("autohotkey", argv=[AUTOHOTKEY, planner.path, *planner.args],
+                        reason="AutoHotkey script, run by AutoHotkey64.exe")
+
+
+executor.register_method("autohotkey", "AutoHotkey script (AutoHotkey64.exe)", _autohotkey)
+```
+
+```powershell
+adapt-cli.exe methods                                    # now lists "autohotkey"
+adapt-cli.exe analyze script.ahk --method autohotkey
+```
+
+* The file needs no plugin class. `register_method()` runs when ADAPT imports
+  the file during plugin discovery, so the method appears in
+  `adapt-cli methods`, in the GUI *Method* list and in the `--method` check.
+* `categories=("text",)` would also make it the `auto` choice for that file
+  category. It replaces the built-in choice, and a category that is not
+  started by default becomes launchable. A category covers every file of its
+  type (`text` is every text file), so use `--method` for narrow cases.
+* The builder runs where the sample runs. The drop-in folders are copied into
+  the disposable VM, so the method exists there, but the program it starts
+  must exist there too, and Windows Sandbox starts as a clean Windows. When
+  the program is missing, return `planner.unavailable(method, reason)`: the
+  dynamic phase is then skipped, the report gives the reason, and the sample
+  is not started in any other way.
+* When the user picks the method, the reason in the report starts with
+  `execution method '<name>' chosen by the user:`.
+
+| `Planner` attribute | Meaning |
+|---|---|
+| `path` | staged file to start (never the original sample) |
+| `cwd` | its folder, the default working directory of `plan()` (for a multi-file sample, the entry's folder in the staged copy) |
+| `ext` | extension of the staged file, in lower case |
+| `category`, `label` | file category and its display name |
+| `arguments`, `args` | the user's arguments (`--args`) as text and as a list |
+| `dll_export` | export chosen by the user (`--export`; the section for INF files) |
+| `exports` | export names of a DLL, read on first use |
+| `subsystem`, `is_64bit`, `is_dotnet` | PE facts, read from the header when the pipeline did not pass them |
+| `plan(method, **fields)` | a `LaunchPlan` with `cwd` filled in |
+| `unavailable(method, reason)` | a plan saying that the file cannot be started here, and why |
+| `build(method)`, `auto()` | the plan of another method or of `auto`, for builders that wrap one |
+
+| `LaunchPlan` field | Meaning |
+|---|---|
+| `method` | method name shown in the report |
+| `argv` | program and arguments (CreateProcess) |
+| `raw_command` | exact command line when `argv` cannot express it (rundll32 parses its own) |
+| `use_shell_execute`, `shell_target`, `shell_params` | open the target with ShellExecuteEx instead (documents, shortcuts) |
+| `cwd` | working directory |
+| `new_console` | give a console program a console of its own |
+| `reason` | why this method was chosen (*Why this method*) |
+| `warnings` | caveats, shown as notes under *Execution* |
+| `unavailable` | when set, the file cannot be started this way here, and the dynamic phase is skipped with this reason |
+
+The pipeline stores the plan in `ctx.shared["launch_plan"]` and copies it to
+`ctx.execution` (`method`, `method_reason`, `notes`, `command_line`). A
+launcher monitor (`wants_to_launch`) receives its `argv` and `cwd`.
+
+A built-in method is a `m_<name>` method of `Planner` (a `-` in the name
+becomes `_`) that is listed in `METHODS`. Map file categories to it in
+`AUTO_METHODS`, and add a line to `_AUTO_NOTES` when `adapt-cli methods`
+should describe it in more detail. `build_launch_plan()` only reads the file,
+so a unit test can check a plan without starting anything.
+
+---
+
+## 10. Multi-file samples
+
+A folder, several selected files or a ZIP archive can be analysed as one
+sample (`adapt/core/bundle.py`). What plugins see:
+
+* `ctx.sample` and `report.sample` describe the **entry**, the file that is
+  launched. `report.bundle` (§4) lists every file. It is `None` for a single
+  file, so check it first.
+* Static plugins and signatures run on the entry as usual. The other files,
+  up to `bundle.max_static_members`, each get a static pass in a context of
+  their own. Only the static plugins named in `bundle.member_static_plugins`
+  run there (an empty list means all of them), plus the signatures when
+  `bundle.member_signatures` is on. Add your plugin's name to that list if it
+  should look at every file.
+* In such a member context, `ctx.shared["bundle_member"]` and
+  `report.meta["bundle_member"]` hold the file's relative path,
+  `report.bundle` is `None`, `ctx.artifacts_dir` is
+  `artifacts\members\<file>_<sha8>`, and no GUI events are sent. The context
+  has no dynamic data.
+* The pipeline merges each file's IOCs (context `bundle file <path>: ...`),
+  commands (tag `bundle:<path>`), artifacts, errors and warnings into the
+  main report. Its findings are merged after the signatures ran on the entry,
+  with the file named in the evidence (`[version.dll] ...`).
+* Dynamic monitors see one run. The whole sample is copied, with its folder
+  layout, below `ctx.execution.staging_dir`, and the entry
+  (`ctx.execution.entry`) is started from there, so it finds the files next
+  to it. The process tracker watches the whole staging folder.
+* Rule generators: see *Multi-file samples* under *Rule generators* (§4).
+* Signatures that look at how the files fit together read
+  `report.bundle.files` and `report.static["bundle"]["members"][<path>]["pe"]`,
+  which a saved `report.json` keeps. `DllSideLoading` (`sig_dll_sideloading`
+  in `builtin_signatures.py`) is an example.
+
+Report sections:
+
+* `html_report.SECTIONS` lists the HTML sections in display order.
+  `SECTION_CONDITIONS` maps a section's anchor id to `predicate(view)` and
+  leaves the section out of reports it does not apply to. *Sample files* uses
+  `view.bundle() is not None`.
+* `report.static` and `report.dynamic` keys listed in
+  `_html_view.KNOWN_STATIC` / `KNOWN_DYNAMIC` get a dedicated renderer. Other
+  keys are shown as JSON under *Static analysis* / *Dynamic data*.
+* `bundle.SOURCE_TITLES` names the input kinds: `folder`, `files`, `archive`,
+  and `image` for the files of a mounted disk image.

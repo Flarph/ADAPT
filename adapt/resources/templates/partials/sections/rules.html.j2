@@ -20,6 +20,7 @@
 <div class="rule">
 <div class="rhead">
 <strong>{{ rule.name }}</strong>
+{% if rule.extra is mapping and rule.extra.get("bundle_file") %}<span class="tag" title="Generated from this file of the multi-file sample">file: {{ rule.extra.get("bundle_file") }}</span>{% endif %}
 {% if rule.validated is sameas true %}<span class="badge val-valid" title="validated">valid</span>
 {% elif rule.validated is sameas false %}<span class="badge val-invalid" title="validation failed">invalid</span>
 {% else %}<span class="badge val-none" title="no validator available">not validated</span>{% endif %}

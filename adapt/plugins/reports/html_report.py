@@ -36,6 +36,7 @@ except ImportError:  # pragma: no cover - reported through check_available()
 #: (anchor id, navigation title) in display order
 SECTIONS: tuple[tuple[str, str], ...] = (
     ("overview", "Overview"),
+    ("sample_files", "Sample files"),
     ("findings", "Findings"),
     ("mitre", "MITRE ATT&CK"),
     ("processes", "Processes"),
@@ -54,9 +55,15 @@ SECTIONS: tuple[tuple[str, str], ...] = (
     ("errors", "Errors"),
 )
 
+#: sections left out of the reports they do not apply to: anchor id -> predicate(view)
+SECTION_CONDITIONS: dict[str, Callable[[ReportView], bool]] = {
+    "sample_files": lambda view: view.bundle() is not None,      # multi-file samples only
+}
+
 #: report attribute dumped as JSON when a section template fails
 _SECTION_DATA = {
-    "overview": "sample", "findings": "findings", "mitre": "findings", "processes": "processes",
+    "overview": "sample", "sample_files": "bundle", "findings": "findings", "mitre": "findings",
+    "processes": "processes",
     "commands": "commands", "registry": "registry", "files": "files", "network": "network", "iocs": "iocs",
     "rules": "rules", "static": "static", "dynamic": "dynamic", "timeline": "timeline",
     "screenshots": "artifacts", "artifacts": "artifacts", "plugins": "plugin_status", "errors": "errors",
@@ -332,6 +339,9 @@ class HtmlReport(Reporter):
 
         sections = []
         for sid, title in SECTIONS:
+            condition = SECTION_CONDITIONS.get(sid)
+            if condition is not None and not self._safe(lambda: condition(view), True):
+                continue
             count = self._safe(lambda: _section_count(view, sid), None)
             try:
                 body = env.get_template(f"partials/sections/{sid}.html.j2").render(base, sid=sid, title=title)
@@ -425,8 +435,12 @@ class HtmlReport(Reporter):
         json_path = out / "report.json"
         findings = sorted(rep.findings, key=lambda f: -_to_int(f.severity))
         meta = rep.meta if isinstance(rep.meta, dict) else {}
+        bundle = common.plain_bundle(rep)         # {} for a single file (or a damaged value): listed as one file
+        files = bundle.get("files") if isinstance(bundle.get("files"), list) else []
         return {
-            "name": rep.sample.name or common.to_plain(rep.sample.path),
+            "name": str(bundle.get("name") or "") or rep.sample.name or common.to_plain(rep.sample.path),
+            "bundle": {"files": bundle.get("file_count") or len(files), "entry": bundle.get("entry") or rep.sample.name}
+            if bundle else None,
             "sha256": rep.sample.sha256,
             "file_type": rep.sample.file_type,
             "verdict": verdict_class(rep.verdict),
@@ -452,6 +466,9 @@ class HtmlReport(Reporter):
 
 def _section_count(view: ReportView, sid: str) -> Optional[int]:
     r = view.report
+    if sid == "sample_files":
+        bundle = view.bundle()
+        return bundle["file_count"] if bundle else None
     if sid == "findings":
         return len(r.findings)
     if sid == "mitre":

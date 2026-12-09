@@ -279,6 +279,10 @@ class RuleGenerator(Plugin):
     #: rule type identifier(s) produced by this generator
     rule_type: ClassVar[str] = ""
     file_extension: ClassVar[str] = ".txt"
+    #: multi-file samples: also call :meth:`generate` for every other file that got its own static pass
+    #: (``ctx.report`` then describes that file; its rules get ``extra["bundle_file"]``). Useful for
+    #: content-based rules such as YARA; behaviour-based rules (Sigma, Snort) describe the whole run once.
+    per_file: ClassVar[bool] = False
 
     def generate(self, ctx: "AnalysisContext") -> list["GeneratedRule"]:  # pragma: no cover - abstract
         raise NotImplementedError

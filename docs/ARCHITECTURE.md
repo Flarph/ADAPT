@@ -24,7 +24,9 @@ adapt/
 │   ├── registry.py         PluginManager: discovery of built-in + drop-in plugins
 │   ├── context.py          AnalysisContext / AnalysisOptions / ExecutionInfo
 │   ├── models.py           AnalysisReport and normalised data classes
-│   ├── executor.py         launches samples (exe, dll, scripts, documents, ...)
+│   ├── executor.py         launch plans per file type (exe, dll, scripts, installers, ...), register_method()
+│   ├── bundle.py           multi-file samples: collect the files, choose the entry, stage, unpack ZIP
+│   ├── diskimage.py        mount / dismount ISO, IMG, VHD and VHDX images
 │   ├── process_tracker.py  follows the sample's process tree (job object + polling + adoption)
 │   ├── _jobobject.py       Windows job object / process handle helpers (ctypes)
 │   ├── environment.py      admin / VM / Sysmon / OS detection
@@ -65,15 +67,16 @@ adapt/
 ```mermaid
 flowchart TD
     A["Sample(s) selected in GUI / CLI"] --> B["AnalysisPipeline.analyze_batch"]
-    B --> C["identify file type, hash, create output folder"]
+    B --> C["identify file type, hash, create output folder (folder / ZIP: collect the files, choose the entry)"]
     C --> S["STATIC plugins (ordered)"]
-    S --> D{"dynamic enabled and sample executable?"}
+    S --> SM["multi-file samples: static pass over the other files"]
+    SM --> D{"dynamic enabled and file type launchable?"}
     D -- "no" --> P
     D -- "yes" --> W{"where? (vm.decide)"}
     W -- "disposable VM" --> X["VMRunner: the same monitors run in Windows Sandbox, results imported"]
     X --> P
     W -- "physical host, not confirmed" --> P
-    W -- "this machine (VM or confirmed host)" --> E["stage copy in %TEMP%\\ADAPT_Staging"]
+    W -- "this machine (VM or confirmed host)" --> E["stage copy in %TEMP%\\ADAPT_Staging, build the launch plan"]
     E --> F["monitors start()"]
     F --> G["launch: api_trace (Frida) or executor"]
     G --> H["tick() loop until timeout / tree exited / cancel"]
@@ -170,6 +173,81 @@ Key points:
 * **Execution window.** `ctx.execution` records the monitor start, the launch,
   the end of the run window and the monitor end. `ctx.in_window(epoch)` lets
   log-based monitors (event logs, Sysmon) keep only relevant records.
+* **Failures.** `_invoke()` isolates every plugin call. An unexpected
+  exception in the dynamic phase itself is caught in `analyze()` and handled
+  by `_dynamic_failed()`: it is recorded as a `dynamic` error,
+  `report.dynamic["execution"]` says whether the sample had been started,
+  monitors left pending or running are marked as failed, and the
+  post-processors, rule generators and reporters still run on the results
+  collected so far.
+
+### Multi-file samples and launch plans
+
+A sample is either a single file or a **bundle** (`core/bundle.py`): a
+folder, a set of files the user selected, or a ZIP archive.
+
+* **Input.** `AnalysisPipeline.analyze()` accepts a path or a `BundleSpec`
+  (`root`, relative `files`, optional `entry`, `name`, `source`). A folder
+  becomes `BundleSpec(source="folder")`. A ZIP archive becomes a bundle when
+  `bundle.expand_archives` is on: `_unpack_zip()` extracts it into
+  `<staging root>\<analysis id>_src` (removed afterwards) with zip-slip,
+  duplicate-name and size checks, and tries `bundle.archive_passwords` on
+  ZipCrypto archives. An archive that cannot be extracted stays a single file
+  and is never executed. What becomes a bundle is decided by the CLI
+  (`plan_samples()`, `--bundle` / `--separate` / `--entry`) and the GUI queue,
+  with `bundle.folder_mode` as the default.
+* **Collection.** `bundle.collect()` walks the root (no links or junctions;
+  limits `bundle.max_files`, `max_total_mb`, `max_depth`), hashes and
+  identifies every file and returns a `SampleBundle` of `BundleFile` records.
+  Its `sha256` is a combined digest over the sorted `relative path\0sha256`
+  lines. `choose_entry()` keeps the user's entry or ranks the launchable files
+  (`ENTRY_BASE_SCORES` per category plus top-level, name, hidden,
+  `autorun.inf` and cross-reference modifiers) and records the reason and
+  whether the margin was clear (`entry_confident`).
+* **Report.** `report.sample` describes the entry file, so existing plugins
+  work unchanged. `report.bundle` holds the `SampleBundle` and
+  `report.meta["bundle"]` a short summary. The output folder is named after
+  the bundle; its `<sha8>` comes from the archive's SHA-256 or the combined
+  hash.
+* **Member pass.** After the static phase, `_run_member_pass()` gives up to
+  `bundle.max_static_members` other files a static pass of their own: one
+  member context per file (`ctx.shared["bundle_member"]` = relative path, no
+  GUI events), the plugins in `bundle.member_static_plugins`, and the
+  signatures when `bundle.member_signatures` is on. `_merge_member()` copies
+  IOCs (context `bundle file <path>: ...`), commands (tag `bundle:<path>`),
+  artifacts (under `artifacts\members\`), errors and warnings into the main
+  report. Member findings are merged after the main signature pass
+  (`_merge_member_findings()`): the same signature id stays one finding, with
+  the evidence prefixed by `[path]`. The results are kept in `static.bundle`
+  and `artifacts\bundle_members.json`.
+* **Staging.** `_stage_sample()` copies the whole bundle with
+  `stage_bundle()` (folder structure and hidden attribute kept, unsafe paths
+  rejected), so the entry finds its DLLs and data files where it expects
+  them. `ctx.execution.entry` and `staging_dir` record where it ran.
+* **Launch plan.** `_plan_launch()` calls `executor.build_launch_plan()`,
+  which turns the staged entry, its category and the `--method` / `--args` /
+  `--export` options into a `LaunchPlan` (`method`, `argv` or a ShellExecute
+  target, `cwd`, console, `reason`, `warnings`). `Planner.auto()` uses
+  `AUTO_METHODS` per category and decides DLLs from their exports (rundll32,
+  regsvr32, DllInstall, Control Panel items, .NET harness; `SysWOW64` tools
+  for 32-bit files). `executor.staged_name()` gives the staged copy the
+  extension Windows needs. A plan with `unavailable` set (no handler, no
+  Python, ...) skips the dynamic phase with that reason;
+  `unsupported_reason()` rules out drivers, ELF/Mach-O files, archives and
+  unknown files before anything is staged. Method, reason, notes and entry
+  are written to `report.dynamic["execution"]`.
+* **Disk images.** For the `mount` method, `_plan_container()` mounts the
+  staged ISO/IMG/VHD/VHDX (`core/diskimage.py`: `Mount-DiskImage`, else the
+  shell's *mount* verb), collects the drive as a bundle (`source="image"`),
+  chooses the entry inside it and plans that file; the method becomes
+  `mount+<method>`. `report.dynamic["disk_image"]` lists the drive, the
+  entry, the reason and the files. Images inside the image are not mounted,
+  and the image is dismounted after the run.
+* **Rules.** Rule generators that set `per_file = True` (only `yara_rules`)
+  also run once per member (`_member_rules()`), with that member's static
+  results and the whole sample's verdict and score. Those rules carry
+  `extra["bundle_file"]`. `reprocess()` keeps them unchanged because the
+  member contexts no longer exist.
 
 ### Dynamic phase in a disposable VM
 
@@ -221,7 +299,11 @@ sequenceDiagram
 * **Exchange folder.** `VMRunner` prepares `%TEMP%\ADAPT_VM\<run id>\` with
   two subfolders. `in\` is mapped read-only to `C:\ADAPT_In` and holds
   `job.json`, the sample, `adapt-cli.exe`, the drop-in folders and, when
-  Sysmon is installed on the host, Sysmon. `out\` is mapped writable to
+  Sysmon is installed on the host, Sysmon. A multi-file sample is copied with
+  `stage_bundle()` into `in\sample\<name>\`, and `exchange.bundle_job()`
+  adds a `bundle` block to `job.json`: relative paths, sizes, hashes and
+  types of every file, the entry and the reason, but no host paths (at most
+  `MAX_BUNDLE_FILES` files). `out\` is mapped writable to
   `C:\ADAPT_Out` and receives `status.json`, `result\` and `done.json`. The
   build's `_internal` folder is mapped read-only to `C:\ADAPT\_internal`.
   `job.json` (`exchange.build_job`) holds the analysis options (dynamic only,
@@ -240,7 +322,9 @@ sequenceDiagram
   Sandbox) copies `adapt-cli.exe` next to the mapped runtime and starts
   `adapt-cli guest C:\ADAPT_In\job.json --out C:\ADAPT_Out`
   (`core/vm/guest.py`). The agent refuses to run unless
-  `detect_environment()` reports a VM. Inside Windows Sandbox only, it
+  `detect_environment()` reports a VM and the SHA-256 of the sample (of
+  every file, for a multi-file sample) matches `job.json`. Inside Windows
+  Sandbox only, it
   installs Sysmon and, when `vm.disable_guest_defender` is set, turns off
   Defender's real-time protection. It then calls
   `AnalysisPipeline.run_dynamic_phase()`, which uses the same monitors,
@@ -329,6 +413,12 @@ particular, do not deadlock or hang:
 * **Outcome fields** are `score` (0–100), `verdict`
   (clean/suspicious/malicious/unknown), `plugin_status`, `errors` and
   `warnings`.
+* **The sample.** `report.sample` always describes the file that is launched.
+  For a multi-file sample, `report.bundle` (`SampleBundle`: `name`, `root`,
+  `entry`, `entry_reason`, `entry_confident`, `files` as `BundleFile`
+  records, `file_count`, `total_size`, combined `sha256`, `skipped`,
+  `source`, `archive`) lists every file, and `report.static["bundle"]`
+  holds the results of the member pass. Both are absent for single files.
 
 Because rule generators and reporters depend only on the normalised
 collections, a new data source (for example an ETW-based monitor) feeds every
@@ -348,6 +438,8 @@ can still be re-processed.
 | Tool definitions | `resources\tools.d` → `<exe dir>\tools.d` → `%APPDATA%\ADAPT\tools.d` |
 | Configuration | `resources\default_config.yaml` ← `config.yaml` (next to the exe if that folder is writable, else `%APPDATA%\ADAPT`, or `ADAPT_CONFIG`) ← `--config` / `--set` / GUI |
 | Disposable VM providers | `windows_sandbox` (built-in) → any plugin module that registers a `VMProvider` with `@register_provider`. `vm.provider` selects one. |
+| Launch methods | `executor.METHODS` / `AUTO_METHODS` (built-in) → any plugin module that calls `executor.register_method()`; a registered method can take over file categories for `auto` ([PLUGIN_DEVELOPMENT.md §9](PLUGIN_DEVELOPMENT.md#9-launch-methods)) |
+| HTML report sections | `html_report.SECTIONS`; a section is shown when its predicate in `SECTION_CONDITIONS` is true (for example *Sample files* only for multi-file samples, see [PLUGIN_DEVELOPMENT.md §10](PLUGIN_DEVELOPMENT.md#10-multi-file-samples)) |
 
 Plugin discovery (`core/registry.py`) imports every module under
 `adapt.plugins` and registers concrete subclasses of the plugin base classes.
@@ -390,7 +482,11 @@ and in the GUI.
    `vm.mode: always` it does not ask; it skips the dynamic phase.
 4. The sample is copied to `%TEMP%\ADAPT_Staging\<analysis id>\` (in the VM:
    the guest's own `%TEMP%`) and executed from there. The original file is
-   never executed.
+   never executed. A multi-file sample is staged as a whole, and relative
+   paths that would leave the staging folder are rejected. ZIP archives are
+   extracted into the staging root with zip-slip, file-count, size and depth
+   limits, and are never executed themselves. Disk images are mounted only in
+   the environment that runs the sample.
 5. After the timeout, the complete tracked process tree is terminated
    (`dynamic.kill_after`). Staging folders are removed afterwards
    (`dynamic.cleanup_staging`).

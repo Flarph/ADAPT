@@ -30,7 +30,7 @@
 <tbody>
 {% for s in samples[:max_rows] %}
 <tr>
-<td><strong>{{ s.name }}</strong><div class="mono small">{{ s.sha256 }}</div>{% if s.file_type %}<div class="muted small">{{ s.file_type }}</div>{% endif %}</td>
+<td><strong>{{ s.name }}</strong>{% if s.bundle %}<div class="muted small">multi-file sample: {{ s.bundle.files }} file{{ "s" if s.bundle.files != 1 }}, entry {{ s.bundle.entry }}</div>{% endif %}<div class="mono small">{{ s.sha256 }}</div>{% if s.file_type %}<div class="muted small">{{ s.file_type }}</div>{% endif %}</td>
 <td><span class="badge verdict-{{ s.verdict }}">{{ s.verdict }}</span></td>
 <td><strong>{{ s.score|score_pct }}</strong>/100<div class="meter"><span class="fill verdict-{{ s.verdict }}" style="width:{{ s.score|score_pct }}%"></span></div></td>
 <td>{{ s.findings }}</td>

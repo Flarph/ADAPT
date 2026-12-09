@@ -28,7 +28,7 @@ from typing import Any, Optional
 from adapt import APP_NAME, REPORT_FORMAT_VERSION, __version__
 from adapt.core.vm.exchange import (CANCEL_FILE, DONE_FILE, MAX_JOB_BYTES, REPORT_FILE, RESULT_DIR, STATE_CANCELLED,
                                     STATE_DONE, STATE_ERROR, STATE_REFUSED, STATE_RUNNING, STATE_STARTING,
-                                    STATUS_FILE, read_json_limited, validate_job, write_json_atomic)
+                                    STATUS_FILE, bundle_from_job, read_json_limited, validate_job, write_json_atomic)
 
 log = logging.getLogger("adapt.vm.guest")
 
@@ -314,6 +314,31 @@ def _run_job(job: dict, in_dir: Path, out: Path, env, status: _StatusWriter, all
     expected = str(spec.get("sha256") or "").lower()
     if expected and hashes.get("sha256", "").lower() != expected:
         return fail("the sample inside the VM does not match the host's SHA-256")
+    bundle = None
+    if isinstance(job.get("bundle"), dict):     # a multi-file sample: every file must have arrived intact
+        bundle_root = _safe_child(in_dir, str(job["bundle"].get("root") or ""))
+        if bundle_root is None or not bundle_root.is_dir():
+            return fail("the files of the multi-file sample are missing from the job folder" + av_hint)
+        bundle = bundle_from_job(job["bundle"], bundle_root)
+        for member in bundle.files:
+            member_path = _safe_child(bundle_root, member.path)
+            if member_path is None or not member_path.is_file():
+                return fail(f"{member.path} of the multi-file sample is missing from the job folder (removed by "
+                            f"antivirus in the VM?){av_hint}")
+            if not member.sha256:
+                continue
+            unreadable = f"cannot read {member.path} inside the VM (blocked by antivirus in the VM?): "
+            try:
+                digest = hash_file(member_path, ("sha256",)).get("sha256", "")
+                if not digest:                  # hash_file() returns nothing for a file it cannot open: why?
+                    with open(member_path, "rb") as fh:
+                        fh.read(1)
+            except OSError as exc:
+                return fail(f"{unreadable}{exc}{av_hint}")
+            if not digest:
+                return fail(f"{unreadable}the file could not be read{av_hint}")
+            if digest.lower() != member.sha256.lower():
+                return fail(f"{member.path} inside the VM does not match the host's SHA-256")
 
     # ------------------------------------------------------------ options
     fields = AnalysisOptions.__dataclass_fields__
@@ -329,7 +354,7 @@ def _run_job(job: dict, in_dir: Path, out: Path, env, status: _StatusWriter, all
                     file_type=str(spec.get("file_type") or ""), category=str(spec.get("category") or "unknown"),
                     extension=str(spec.get("extension") or sample_path.suffix.lower()),
                     mime=str(spec.get("mime") or ""))
-    report = AnalysisReport(sample=sample, report_version=REPORT_FORMAT_VERSION)
+    report = AnalysisReport(sample=sample, report_version=REPORT_FORMAT_VERSION, bundle=bundle)
     report.meta = {"tool": APP_NAME, "tool_version": __version__,
                    "analysis_id": str(job.get("analysis_id") or job.get("run_id") or ""),
                    "started": now_iso(), "host": env.to_dict(), "options": options.to_dict(),

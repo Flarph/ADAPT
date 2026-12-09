@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 
 from adapt.core.plugin import PluginOption, Reporter
+from adapt.plugins.reports import _common as common
 
 
 class JsonReport(Reporter):
@@ -52,7 +53,7 @@ class JsonReport(Reporter):
     def summary(ctx) -> dict:
         r = ctx.report
         s = r.sample
-        return {
+        out = {
             "sample": {"name": s.name, "size": s.size, "md5": s.md5, "sha1": s.sha1, "sha256": s.sha256,
                        "file_type": s.file_type, "category": s.category},
             "verdict": r.verdict,
@@ -68,3 +69,17 @@ class JsonReport(Reporter):
             "started": r.meta.get("started", ""),
             "finished": r.meta.get("finished", ""),
         }
+        execution = r.dynamic.get("execution") if isinstance(r.dynamic, dict) else None
+        if isinstance(execution, dict) and execution.get("method"):
+            out["execution"] = {"method": execution.get("method", ""),
+                                "method_reason": execution.get("method_reason", ""),
+                                "skipped": bool(execution.get("skipped"))}
+        b = common.plain_bundle(r)     # {} for a single file (or a damaged value)
+        if b:                          # multi-file sample: "sample" above is the entry file
+            files = [f for f in (b.get("files") if isinstance(b.get("files"), list) else []) if isinstance(f, dict)]
+            out["bundle"] = {"name": b.get("name", ""), "source": b.get("source", ""),
+                             "file_count": b.get("file_count") or len(files), "entry": b.get("entry", ""),
+                             "entry_reason": b.get("entry_reason", ""), "sha256": b.get("sha256", ""),
+                             "files": [{"path": f.get("path", ""), "sha256": f.get("sha256", ""),
+                                        "is_entry": bool(f.get("is_entry"))} for f in files]}
+        return out

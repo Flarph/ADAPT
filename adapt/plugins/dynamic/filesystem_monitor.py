@@ -206,7 +206,13 @@ class FilesystemMonitor(DynamicMonitor):
         recursive = bool(self.opt("recursive"))
 
         staged = str(getattr(ctx.sample, "staged_path", "") or ctx.execution.staged_path or "")
-        staging_dir = os.path.dirname(os.path.abspath(staged)) if staged else ""
+        # the run's staging folder: a multi-file sample's entry may sit in a sub-folder of it
+        staging_dir = str(getattr(ctx.execution, "staging_dir", "") or "")
+        if staging_dir:
+            staging_dir = os.path.abspath(staging_dir)
+        elif staged:
+            staging_dir = os.path.dirname(os.path.abspath(staged))
+        container = str(getattr(ctx.execution, "container", "") or "")   # mounted disk image
 
         candidates: list[str] = []
         for spec in self.opt("watch_dirs") or []:
@@ -218,6 +224,8 @@ class FilesystemMonitor(DynamicMonitor):
             candidates.append(path)
         if staging_dir:
             candidates.append(staging_dir)
+        if container and os.path.isdir(container):
+            candidates.append(container)
 
         ignore, allow = self._ignore_dirs(ctx, candidates, staging_dir)
         patterns, pattern_errors = _compile(self.opt("ignore_patterns"))

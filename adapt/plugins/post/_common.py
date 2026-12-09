@@ -124,8 +124,10 @@ def under(path: str, parent: str) -> bool:
 
 def staging_dirs(ctx) -> tuple[str, str]:
     """``(per-run staging folder, staging root)`` of this analysis ('' when unknown)."""
-    staged = ctx.sample.staged_path or getattr(ctx.execution, "staged_path", "") or ""
-    run_dir = str(Path(staged).parent) if staged else ""
+    run_dir = str(getattr(ctx.execution, "staging_dir", "") or "")   # multi-file samples: entry in a sub-folder
+    if not run_dir:
+        staged = ctx.sample.staged_path or getattr(ctx.execution, "staged_path", "") or ""
+        run_dir = str(Path(staged).parent) if staged else ""
     root = ""
     try:
         configured = ctx.config.get("dynamic.staging_dir") or "%TEMP%\\ADAPT_Staging"

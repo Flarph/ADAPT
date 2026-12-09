@@ -415,6 +415,7 @@ class YaraRuleGenerator(RuleGenerator):
                    "yara-python).")
     rule_type = "yara"
     file_extension = ".yar"
+    per_file = True          # multi-file samples: one content rule per analysed file of the bundle
     order = 10
     version = "1.0"
     options = [

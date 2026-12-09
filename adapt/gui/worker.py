@@ -15,6 +15,11 @@ handler (``confirm_handler_connected`` False) the answer is always "skip".
 The pipeline only asks when the sample would run on *this* machine - not when
 the dynamic phase runs in a disposable VM (``vm.mode``). When a disposable VM
 was wanted but could not be used, :attr:`ConfirmRequest.vm_note` says why.
+
+An analysis job takes a list of inputs: file paths, folder paths and
+:class:`~adapt.core.bundle.BundleSpec` objects (several dependent files that are
+analysed together as ONE sample). They are handed to
+:meth:`~adapt.core.pipeline.AnalysisPipeline.analyze_batch` unchanged.
 """
 
 from __future__ import annotations
@@ -85,7 +90,7 @@ class PipelineThread(QThread):
     failed = Signal(str)               # unexpected exception (message)
     job_done = Signal(object)          # summary dict, always emitted last
 
-    def __init__(self, config, mode: str = MODE_ANALYZE, *, paths: Optional[list[str]] = None, options=None,
+    def __init__(self, config, mode: str = MODE_ANALYZE, *, paths: Optional[list[Any]] = None, options=None,
                  report_path: str = "", rule_types: Optional[list[str]] = None, signatures: bool = False,
                  rules: bool = True, reports: bool = True, output_dir: str = "", log_level: Any = None,
                  parent=None):
@@ -93,7 +98,7 @@ class PipelineThread(QThread):
         self.setObjectName("adapt-pipeline")
         self.config = config.copy()  # the run never mutates the GUI's configuration
         self.mode = mode
-        self.paths = list(paths or [])
+        self.paths = list(paths or [])  # str paths and/or BundleSpec objects (multi-file samples)
         self.options = options
         self.report_path = str(report_path or "")
         self.rule_types = None if rule_types is None else list(rule_types)
@@ -116,7 +121,8 @@ class PipelineThread(QThread):
 
     # ------------------------------------------------------------ factories
     @classmethod
-    def for_analysis(cls, config, paths: list[str], options, **kwargs) -> "PipelineThread":
+    def for_analysis(cls, config, paths: list[Any], options, **kwargs) -> "PipelineThread":
+        """Analyse *paths* (file/folder paths and/or :class:`~adapt.core.bundle.BundleSpec` objects)."""
         return cls(config, MODE_ANALYZE, paths=paths, options=options, **kwargs)
 
     @classmethod
@@ -261,10 +267,18 @@ def _vm_note(ctx) -> str:
 
 def _ctx_summary(ctx) -> dict:
     report = ctx.report
+    bundle = getattr(report, "bundle", None)
+    shared = getattr(ctx, "shared", None) or {}
+    meta = getattr(report, "meta", None) or {}
     return {"name": report.sample.name, "path": report.sample.path, "sha256": report.sample.sha256,
             "verdict": report.verdict, "score": report.score, "output_dir": str(ctx.output_dir),
             "findings": len(report.findings), "rules": len(report.rules),
-            "html_report": ctx.shared.get("html_report", "")}
+            "html_report": shared.get("html_report", ""),
+            # what was queued: the file, the folder of a multi-file sample or the archive it came from
+            "source": shared.get("input") or meta.get("input") or report.sample.path,
+            "bundle": getattr(bundle, "name", "") if bundle is not None else "",
+            "file_count": getattr(bundle, "file_count", 1) if bundle is not None else 1,
+            "entry": getattr(bundle, "entry", "") if bundle is not None else ""}
 
 
 def _options_from_report(report_path: str):

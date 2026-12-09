@@ -4,7 +4,7 @@ A benign PowerShell script (written to a fresh ``%TEMP%\\adapt_hostmon_a_live_*`
 folder) is analysed with
 
     python -m adapt analyze <script> --only registry,filesystem,system_state,screenshots
-                            --allow-host -t 20 -o %TEMP%\\adapt_hostmon_a_out
+                            --no-vm --allow-host -t 20 -o %TEMP%\\adapt_hostmon_a_out
 
 The script only creates harmless artefacts named ``ADAPTTest_hostmon_a*``:
 
@@ -208,8 +208,10 @@ class LiveHostMonitorTest(unittest.TestCase):
         script = cls.work / f"{MARKER}_live.ps1"
         script.write_text(SCRIPT.replace("__LOG__", str(cls.log_path)), encoding="utf-8")
         python = str(PYTHON) if PYTHON.is_file() else sys.executable
-        cmd = [python, "-m", "adapt", "analyze", str(script), "--only", ",".join(OUR_PLUGINS), "--allow-host",
-               "-t", "20", "-o", str(OUT_DIR)]
+        # --no-vm: this test is about the host monitors - without it a disposable VM (Windows Sandbox), when the
+        # computer has one, would run the harmless script instead and the host would see nothing
+        cmd = [python, "-m", "adapt", "analyze", str(script), "--only", ",".join(OUR_PLUGINS), "--no-vm",
+               "--allow-host", "-t", "20", "-o", str(OUT_DIR)]
         started = time.monotonic()
         proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8",
                               errors="replace", timeout=ANALYSIS_TIMEOUT, stdin=subprocess.DEVNULL,

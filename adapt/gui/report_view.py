@@ -3,6 +3,11 @@
 :class:`ReportView` is used by the main window (results of the current run and
 File -> Open report.json...). It copes with missing keys, wrong types and empty
 reports - every tab is populated independently and failures are logged.
+
+The "Sample files" tab lists the files of a multi-file sample (the report's
+top-level ``bundle`` section: the entry file that was started and every file
+copied next to it) together with the result of each file's own static pass
+(``static.bundle.members``). For a single-file report it shows that one file.
 """
 
 from __future__ import annotations
@@ -11,7 +16,7 @@ import datetime as _dt
 import json
 import logging
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -21,6 +26,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFileDia
                                QLabel, QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit, QSizePolicy,
                                QSplitter, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
+from adapt.core.bundle import SOURCE_TITLES
 from adapt.core.vm.display import analysis_host_text, vm_rows
 from adapt.core.vm.display import needs_attention as vm_needs_attention
 from adapt.gui import theme
@@ -30,11 +36,14 @@ from adapt.gui.widgets import (RECORD_ROLE, Column, DataTable, JsonTreeView, Key
 
 log = logging.getLogger("adapt.gui.report")
 
-TAB_NAMES = ("Overview", "Findings", "Processes", "Commands", "Registry", "Files", "Network", "IOCs", "Rules",
-             "Static", "Dynamic", "Timeline", "Artifacts", "Plugins", "Errors")
+TAB_NAMES = ("Overview", "Sample files", "Findings", "Processes", "Commands", "Registry", "Files", "Network",
+             "IOCs", "Rules", "Static", "Dynamic", "Timeline", "Artifacts", "Plugins", "Errors")
 TAB_TITLES = {"Errors": "Errors / Warnings"}
 TIMELINE_CAP = 20000
 DEFANG_TYPES = {"url", "domain", "ip", "ipv4", "ipv6", "email", "hostname", "fqdn", "uri"}
+#: how the files of a multi-file sample were given to ADAPT (``bundle.source``)
+BUNDLE_SOURCES = SOURCE_TITLES
+ENTRY_MARK = "\u2605"
 
 
 # ==========================================================================
@@ -52,6 +61,24 @@ def _as_list(value: Any) -> list[dict]:
     if not isinstance(value, (list, tuple)):
         return []
     return [v for v in value if isinstance(v, dict)]
+
+
+def _as_seq(value: Any) -> list:
+    """``value`` when it is a list (or tuple), else ``[]`` - for lists of plain values (names, signers...)."""
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
+def _member_findings(member: dict) -> list[dict]:
+    """The findings of one file's own static pass (junk entries of a damaged report left out)."""
+    return [f for f in _as_seq(member.get("findings")) if isinstance(f, dict)]
+
+
+def _bundle_file_count(bundle: dict) -> int:
+    """Number of files of a multi-file sample (the report's ``bundle`` section)."""
+    count = bundle.get("file_count") if isinstance(bundle, dict) else None
+    if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+        return count
+    return len(_as_list(bundle.get("files"))) if isinstance(bundle, dict) else 0
 
 
 def _noise(rec: dict) -> bool:
@@ -505,6 +532,8 @@ class ReportView(QWidget):
         self.tables: dict[str, DataTable] = {}
         self._ioc_defang = False
         self._html_path: Optional[Path] = None
+        self._bundle: dict = {}            # the report's "bundle" section ({} for a single-file sample)
+        self._bundle_members: dict = {}    # static.bundle.members: {relative path: summary of its own pass}
 
         # ---------------- header
         self.badge = VerdictBadge()
@@ -539,7 +568,8 @@ class ReportView(QWidget):
         self.tabs.setDocumentMode(True)
         self.tabs.setUsesScrollButtons(True)
         builders: dict[str, Callable[[], QWidget]] = {
-            "Overview": self._build_overview, "Findings": self._build_findings,
+            "Overview": self._build_overview, "Sample files": self._build_sample_files,
+            "Findings": self._build_findings,
             "Processes": self._build_processes, "Commands": self._build_commands,
             "Registry": self._build_registry, "Files": self._build_files, "Network": self._build_network,
             "IOCs": self._build_iocs, "Rules": self._build_rules, "Static": self._build_static,
@@ -580,6 +610,32 @@ class ReportView(QWidget):
         rl.addWidget(self.counts_view, 2)
         split = _splitter(Qt.Orientation.Horizontal, self.overview, right, sizes=[560, 520])
         return _page(split)
+
+    def _build_sample_files(self) -> QWidget:
+        self.sample_files_note = muted_label("")
+        self.bundle_summary = KeyValueView()
+        table = self._table("sample_files", [
+            Column("Entry", "is_entry", getter=lambda r: ENTRY_MARK if r.get("is_entry") else "", width=54,
+                   tooltip="\u2605 = the entry file: the file that was started"),
+            Column("Path", "path", max_width=460),
+            Column("Type", "file_type", max_width=260),
+            Column("Size", "size", "size"),
+            Column("SHA256", "sha256", max_width=200),
+            Column("Hidden", "hidden", "bool", color=lambda v, r: "suspicious" if v else None,
+                   tooltip="The hidden attribute was set on the original file"),
+            Column("Analysed", "analysed", "bool", tooltip="The file received a static analysis of its own"),
+            Column("Findings", getter=self._sample_file_findings, kind="int",
+                   tooltip="Findings of the file's own static analysis (the entry file: see the Findings tab)"),
+            Column("Note", "note", max_width=420),
+        ], row_color=lambda r: "muted" if r.get("skipped") else ("accent" if r.get("is_entry") else None),
+            search_extra=lambda r: f"{r.get('category') or ''} {r.get('md5') or ''} {r.get('sha1') or ''}")
+        self.sample_file_details = _readonly_text(mono=True)
+        self.sample_file_details.setPlaceholderText("Select a file to see its hashes, its type and the result of its "
+                                                    "own static analysis.")
+        table.row_selected.connect(self._show_sample_file)
+        right = _splitter(Qt.Orientation.Vertical, table, self.sample_file_details, sizes=[360, 220])
+        split = _splitter(Qt.Orientation.Horizontal, self.bundle_summary, right, sizes=[400, 760])
+        return _page(self.sample_files_note, split)
 
     def _build_findings(self) -> QWidget:
         table = self._table("findings", [
@@ -894,6 +950,7 @@ class ReportView(QWidget):
         self.source_path = str(source_path or "")
         self.output_dir = str(output_dir or (Path(source_path).parent if source_path else ""))
         loaders = (("header", self._load_header), ("Overview", self._load_overview),
+                   ("Sample files", self._load_sample_files),
                    ("Findings", self._load_findings), ("Processes", self._load_processes),
                    ("Commands", self._load_commands), ("Registry", self._load_registry),
                    ("Files", self._load_files), ("Network", self._load_network), ("IOCs", self._load_iocs),
@@ -918,8 +975,14 @@ class ReportView(QWidget):
             self.subtitle_label.setText("Run an analysis or open a report.json (File \u2192 Open report.json\u2026)")
         else:
             self.badge.set_verdict(str(data.get("verdict") or "unknown"), data.get("score"))
-            self.title_label.setText(str(sample.get("name") or Path(self.source_path).parent.name or "Report"))
+            bundle = _as_dict(data.get("bundle"))
+            title = str(sample.get("name") or Path(self.source_path).parent.name or "Report")
             bits = []
+            if bundle:
+                count = _bundle_file_count(bundle)
+                title = f"{bundle.get('name') or title} ({count} file{'' if count == 1 else 's'})"
+                bits.append(f"entry {bundle.get('entry') or sample.get('name') or '?'}")
+            self.title_label.setText(title)
             if sample.get("sha256"):
                 bits.append(f"SHA256 {sample['sha256']}")
             if sample.get("file_type"):
@@ -965,6 +1028,12 @@ class ReportView(QWidget):
             ("Category", "category"), ("Extension", "extension"), ("MIME", "mime"), ("Staged path", "staged_path"))
             if sample.get(key) not in (None, "")]
         rows = [(k, human_size(v) + f" ({v} bytes)" if k == "Size" else to_text(v)) for k, v in rows]
+        bundle = _as_dict(data.get("bundle"))
+        if bundle:
+            count = _bundle_file_count(bundle)
+            text = (f"{bundle.get('name') or '?'}: {count} file{'' if count == 1 else 's'}, "
+                    f"entry {bundle.get('entry') or sample.get('name') or '?'}")
+            rows.insert(0, ("Multi-file sample", text + " (see the Sample files tab)", "accent"))
         sections.append(("Sample", rows))
         hashes: dict[str, Any] = {}
         for key in ("md5", "sha1", "sha256"):
@@ -1047,6 +1116,186 @@ class ReportView(QWidget):
         items = _as_list(records)
         noise = sum(1 for r in items if hidden(r))
         return f"{len(items) - noise}" + (f"  (+{noise} noise/whitelisted)" if noise else "")
+
+    # ---------------------------------------------------------------- sample files
+    def _load_sample_files(self, data: dict) -> None:
+        bundle = _as_dict(data.get("bundle"))
+        sample = _as_dict(data.get("sample"))
+        static_bundle = _as_dict(_as_dict(data.get("static")).get("bundle"))
+        self._bundle = bundle
+        self._bundle_members = _as_dict(static_bundle.get("members"))
+        records: list[dict] = []
+        sections: list = []
+        if bundle:
+            records = [dict(f) for f in _as_list(bundle.get("files"))]
+            for skipped in _as_list(bundle.get("skipped")):
+                reason = str(skipped.get("reason") or "skipped")
+                records.append({"path": str(skipped.get("path") or ""), "skipped": True, "reason": reason,
+                                "note": f"not included: {reason}"})
+            sections = self._bundle_sections(bundle, static_bundle, sample)
+            count = _bundle_file_count(bundle)
+            note = (f"Multi-file sample: {count} file{'' if count == 1 else 's'} were analysed together - the entry "
+                    f"file ({ENTRY_MARK}) was started with every other file next to it.")
+        elif sample:
+            name = str(sample.get("name") or Path(str(sample.get("path") or "")).name or "sample")
+            rec = {key: sample.get(key) for key in ("size", "md5", "sha1", "sha256", "file_type", "category",
+                                                    "extension")}
+            rec.update({"path": name, "is_entry": True, "analysed": True, "note": ""})
+            records = [rec]
+            sections = [("Sample", [("Kind", "single file"), ("Path", to_text(sample.get("path")))])]
+            note = ("Single-file sample. To analyse files that depend on each other (an EXE with its DLLs, a script "
+                    "with its payload) as one sample, add their folder or select them in the queue and choose "
+                    "'Analyse \u2026 together as one sample'.")
+        else:
+            note = ""
+        self.sample_files_note.setText(note)
+        self.sample_files_note.setVisible(bool(note))
+        self.bundle_summary.set_sections(sections)
+        table = self.tables["sample_files"]
+        table.set_records(records)
+        self.sample_file_details.setPlainText("")
+        entry_row = next((i for i, r in enumerate(table.visible_records()) if r.get("is_entry")), -1)
+        if entry_row >= 0 and len(records) > 1:
+            table.select_row(entry_row)
+
+    @staticmethod
+    def _bundle_sections(bundle: dict, static_bundle: dict, sample: dict) -> list:
+        count = _bundle_file_count(bundle)
+        source = str(bundle.get("source") or "folder")
+        skipped = _as_list(bundle.get("skipped"))
+        archive = _as_dict(bundle.get("archive"))
+        rows: list[tuple] = [
+            ("Name", to_text(bundle.get("name"))),
+            ("Given as", BUNDLE_SOURCES.get(source, source)),
+        ]
+        if bundle.get("root"):
+            rows.append(("Unpacked to" if source == "archive" else "Folder", to_text(bundle.get("root"))))
+        rows.append(("Files", f"{count}" + (f"  (+{len(skipped)} not included)" if skipped else ""),
+                     "warning" if skipped else None))
+        if bundle.get("total_size") not in (None, ""):
+            rows.append(("Total size", f"{human_size(bundle.get('total_size'))} ({bundle.get('total_size')} bytes)"))
+        if bundle.get("sha256"):
+            rows.append(("Combined SHA256", str(bundle.get("sha256"))))
+        entry = str(bundle.get("entry") or sample.get("name") or "")
+        confident = bundle.get("entry_confident", True) is not False
+        rows.append(("Entry file", f"{ENTRY_MARK} {entry}" + ("" if confident else
+                                                             "  (uncertain - check that this is the file to start)"),
+                     "accent" if confident else "warning"))
+        if bundle.get("entry_reason"):
+            rows.append(("Why this file", to_text(bundle.get("entry_reason"))))
+        sections: list = [("Multi-file sample", rows)]
+        if archive:
+            arch_rows = [(label, to_text(archive.get(key))) for label, key in (
+                ("Archive", "name"), ("Path", "path"), ("MD5", "md5"), ("SHA1", "sha1"), ("SHA256", "sha256"))
+                if archive.get(key) not in (None, "")]
+            if archive.get("size") not in (None, ""):
+                arch_rows.insert(2, ("Size", f"{human_size(archive.get('size'))} ({archive.get('size')} bytes)"))
+            arch_rows.append(("Password", to_text(archive.get("password_used")) or "none (not encrypted)"))
+            if archive.get("files") not in (None, ""):
+                arch_rows.append(("Files unpacked", to_text(archive.get("files"))))
+            sections.append(("ZIP archive", arch_rows))
+        if static_bundle:
+            plugins = static_bundle.get("plugins")
+            sections.append(("Static analysis of the other files", [
+                ("Files analysed", f"{to_text(static_bundle.get('analysed'))} of {to_text(static_bundle.get('files'))}"
+                                   " (including the entry file)"),
+                ("Plugins", to_text(plugins) if plugins else "every static plugin"),
+                ("Signatures", to_text(bool(static_bundle.get("signatures")))),
+            ]))
+        if skipped:
+            sections.append(("Not included", [(to_text(s.get("path")), to_text(s.get("reason")), "warning")
+                                              for s in skipped[:200]]))
+        return sections
+
+    def _member(self, rel: Any) -> dict:
+        """Summary of the own static pass of one file of a multi-file sample ({} when it had none)."""
+        key = str(rel or "")
+        members = self._bundle_members
+        if key in members:
+            return _as_dict(members.get(key))
+        low = key.lower()
+        return next((_as_dict(v) for k, v in members.items() if str(k).lower() == low), {})
+
+    def _sample_file_findings(self, rec: dict) -> Optional[int]:
+        if rec.get("skipped") or rec.get("is_entry"):
+            return None
+        member = self._member(rec.get("path"))
+        return len(_member_findings(member)) if member else None
+
+    def _show_sample_file(self, rec: Optional[dict]) -> None:
+        self.sample_file_details.setPlainText(self.sample_file_text(rec) if rec else "")
+
+    def sample_file_text(self, rec: dict) -> str:
+        """Details of one row of the Sample files tab (hashes, type and the file's own static pass)."""
+        lines = [str(rec.get("path") or "")]
+        if rec.get("skipped"):
+            lines.append(f"Not included in the analysis: {rec.get('reason') or 'skipped'}")
+            return "\n".join(lines)
+        for label, key in (("Type", "file_type"), ("Category", "category"), ("Size", "size"), ("MD5", "md5"),
+                           ("SHA1", "sha1"), ("SHA256", "sha256")):
+            value = rec.get(key)
+            if value in (None, ""):
+                continue
+            if key == "size":
+                value = f"{human_size(value)} ({value} bytes)"
+            lines.append(f"{label + ':':<10}{value}")
+        if rec.get("hidden"):
+            lines.append(f"{'Hidden:':<10}yes - the hidden attribute was set on the original file")
+        if rec.get("note"):
+            lines.append(f"{'Note:':<10}{rec.get('note')}")
+        if rec.get("is_entry"):
+            lines += ["", f"{ENTRY_MARK} Entry file: this file was started. Its analysis is the main report (see the "
+                          "other tabs)."]
+            if self._bundle.get("entry_reason"):
+                lines.append(f"Why this file: {self._bundle.get('entry_reason')}")
+            return "\n".join(lines)
+        member = self._member(rec.get("path"))
+        if not member:
+            lines += ["", "No static analysis of its own (see the setting Multi-file samples \u2192 Files analysed "
+                          "individually)." if self._bundle else ""]
+            return "\n".join(lines).rstrip()
+        lines += ["", "Own static analysis:"]
+        findings = _member_findings(member)
+        if findings:
+            lines.append(f"  Findings ({len(findings)}):")
+            for f in sorted(findings, key=lambda x: -(x.get("severity") if isinstance(x.get("severity"),
+                                                                                      (int, float)) else 0)):
+                lines.append(f"    [{to_text(f.get('severity'), 'severity')}] {f.get('name') or f.get('id') or ''}"
+                             + (f"  ({f.get('id')})" if f.get("id") else ""))
+        else:
+            lines.append("  Findings: none")
+        lines.append(f"  IOCs: {to_text(member.get('iocs', 0))}   Commands: {to_text(member.get('commands', 0))}   "
+                     f"Errors: {to_text(member.get('errors', 0))}")
+        plugins = _as_dict(member.get("plugins"))
+        if plugins:
+            lines.append("  Plugins: " + ", ".join(f"{name} {status}" for name, status in plugins.items()))
+        signatures = _as_dict(member.get("signatures"))
+        if signatures:
+            counts = Counter(str(status) for status in signatures.values())
+            text = (f"  Signatures: {len(signatures)} checked ("
+                    + ", ".join(f"{n} {status}" for status, n in counts.most_common()) + ")")
+            failed = sorted(str(name) for name, status in signatures.items() if status == "error")
+            if failed:
+                text += " \u2013 failed: " + ", ".join(failed)
+            lines.append(text)
+        pe = _as_dict(member.get("pe"))
+        if pe:
+            lines += ["", "PE:"]
+            kind = "DLL" if pe.get("is_dll") else "executable"
+            lines.append(f"  {kind}" + (f", internal name {pe.get('dll_name')}" if pe.get("dll_name") else ""))
+            imports = [str(i) for i in _as_seq(pe.get("imports"))]
+            if imports:
+                lines.append(f"  Imports ({len(imports)}): " + ", ".join(imports[:40])
+                             + (" \u2026" if len(imports) > 40 else ""))
+            if pe.get("exports"):
+                text = f"  Exports: {pe.get('exports')}"
+                if pe.get("forwarded_exports"):
+                    targets = ", ".join(str(t) for t in _as_seq(pe.get("forward_targets")))
+                    text += f" ({pe.get('forwarded_exports')} forwarded" + (f" to {targets}" if targets else "") + ")"
+                lines.append(text)
+            signers = ", ".join(str(s) for s in _as_seq(pe.get("signers")))
+            lines.append("  Signed" + (f" by {signers}" if signers else "") if pe.get("signed") else "  Not signed")
+        return "\n".join(lines)
 
     def _load_findings(self, data: dict) -> None:
         self.tables["findings"].set_records(_as_list(data.get("findings")))
@@ -1240,7 +1489,9 @@ class ReportView(QWidget):
     def _update_tab_titles(self) -> None:
         data = self.data
         net = _as_dict(data.get("network"))
+        bundle = _as_dict(data.get("bundle"))   # same rule as _load_sample_files: anything else is one file
         counts = {
+            "Sample files": _bundle_file_count(bundle) if bundle else (1 if _as_dict(data.get("sample")) else 0),
             "Findings": len(_as_list(data.get("findings"))),
             "Processes": len(_as_list(data.get("processes"))),
             "Commands": len(_as_list(data.get("commands"))),

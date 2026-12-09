@@ -830,7 +830,8 @@ class IntegrationTests(unittest.TestCase):
 
     def _analyze(self, sample: Path, *extra: str) -> tuple[dict, dict]:
         since = time.time()
-        cmd = [sys.executable, "-m", "adapt", "analyze", str(sample), "--only", "api_trace", "--allow-host",
+        # --no-vm: the tracer is tested on this computer, not in a disposable VM (Windows Sandbox) when one exists
+        cmd = [sys.executable, "-m", "adapt", "analyze", str(sample), "--only", "api_trace", "--no-vm", "--allow-host",
                "-t", "15", "-o", str(OUT_DIR), *extra]
         proc = subprocess.Popen(cmd, cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, env=dict(os.environ, PYTHONIOENCODING="utf-8"),

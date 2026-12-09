@@ -14,6 +14,8 @@ import time
 from collections import Counter, defaultdict
 from typing import Any, Iterable, Optional
 
+from adapt.core.bundle import pe_brief
+from adapt.core.config import as_bool
 from adapt.core.models import Finding
 from adapt.core.plugin import PluginOption, Signature
 from adapt.core.utils import is_ip, registered_domain
@@ -1045,3 +1047,116 @@ class AutostartDropped(_BuiltinSignature):
                         mitre.append("T1053.005")
                         evidence.append(C.text(blob))
         return [self._make(evidence, best, mitre=list(dict.fromkeys(mitre)))] if best else []
+
+
+# =========================================================================== DLL side-loading (multi-file samples)
+#: Windows DLLs that programs load from their own folder before System32 - the names planted next to a
+#: (often legitimate, signed) executable in side-loading attacks
+SIDELOAD_DLLS = frozenset({
+    "version.dll", "winmm.dll", "dbghelp.dll", "dbgcore.dll", "uxtheme.dll", "cryptbase.dll", "cryptsp.dll",
+    "wtsapi32.dll", "dwmapi.dll", "userenv.dll", "profapi.dll", "iphlpapi.dll", "winhttp.dll", "wininet.dll",
+    "msimg32.dll", "secur32.dll", "sspicli.dll", "wer.dll", "propsys.dll", "edputil.dll", "oleacc.dll",
+    "dxgi.dll", "d3d9.dll", "d3d11.dll", "mscoree.dll", "netapi32.dll", "netutils.dll", "srvcli.dll",
+    "wkscli.dll", "mpr.dll", "credui.dll", "cscapi.dll", "linkinfo.dll", "ntmarta.dll", "dnsapi.dll",
+    "fwpuclnt.dll", "rasapi32.dll", "rasman.dll", "rtutils.dll", "winsta.dll", "xmllite.dll", "dui70.dll",
+    "duser.dll", "wintrust.dll", "mswsock.dll", "wsock32.dll", "apphelp.dll", "bcrypt.dll", "ncrypt.dll",
+    "amsi.dll", "dwrite.dll", "windowscodecs.dll", "winspool.drv", "cryptnet.dll", "wow64log.dll",
+})
+#: "KnownDLLs" - always loaded from System32, so a copy next to the program is never used
+KNOWN_DLLS = frozenset({
+    "advapi32.dll", "clbcatq.dll", "combase.dll", "comdlg32.dll", "coml2.dll", "difxapi.dll", "gdi32.dll",
+    "gdiplus.dll", "imagehlp.dll", "imm32.dll", "kernel32.dll", "kernelbase.dll", "msctf.dll", "msvcrt.dll",
+    "normaliz.dll", "nsi.dll", "ntdll.dll", "ole32.dll", "oleaut32.dll", "psapi.dll", "rpcrt4.dll", "sechost.dll",
+    "setupapi.dll", "shcore.dll", "shell32.dll", "shlwapi.dll", "user32.dll", "wldap32.dll", "wow64.dll",
+    "wow64cpu.dll", "wow64win.dll", "ws2_32.dll",
+})
+#: runtime libraries that applications legitimately ship next to their executable
+_SIDELOAD_EXCLUDE_RE = re.compile(r"^(vcruntime|msvcp|msvcr|ucrtbase|api-ms-win-|ext-ms-win-|concrt|vccorlib|vcomp|"
+                                  r"mfc\d|d3dcompiler_|vulkan-1\.|opengl32\.|dxcompiler\.|dxil\.)", re.I)
+_SIDELOAD_EXTS = (".dll", ".drv", ".ocx")
+
+
+def _in_system32(name: str) -> bool:
+    """True when ``%SystemRoot%\\System32`` of this computer has a file called ``name``."""
+    root = os.environ.get("SystemRoot") or os.environ.get("windir") or ""
+    if not root or not re.fullmatch(r"[\w.\-]+", name):
+        return False
+    try:
+        return os.path.isfile(os.path.join(root, "System32", name))
+    except (OSError, ValueError):
+        return False
+
+
+class DllSideLoading(_BuiltinSignature):
+    name = "sig_dll_sideloading"
+    title = "Possible DLL side-loading"
+    description = ("A multi-file sample places a DLL next to an executable, where Windows looks for it before the "
+                   "system folders: a DLL named like a Windows library, or an unsigned DLL imported by a signed "
+                   "program. Starting the program then runs the planted DLL inside it.")
+    order = 215
+    severity = 6
+    mitre = ["T1574.002"]
+    signature_category = "defense_evasion"
+    options = [
+        PluginOption("check_system32", "bool", True, "Compare with System32",
+                     "Also flag DLLs whose name exists in this computer's System32 folder (not only the "
+                     "built-in list of commonly side-loaded DLLs)"),
+    ]
+
+    def check(self, ctx):
+        report = ctx.report
+        bundle = getattr(report, "bundle", None)
+        if bundle is None or len(bundle.files) < 2:
+            return []
+        folders: dict[str, list] = defaultdict(list)     # folder of the bundle -> executables in it
+        for f in bundle.files:
+            if f.category == "pe_exe":
+                folders[f.path.rpartition("/")[0].lower()].append(f)
+        if not folders:
+            return []
+        static = report.static if isinstance(report.static, dict) else {}
+        info = static.get("bundle") if isinstance(static.get("bundle"), dict) else {}
+        members = info.get("members") if isinstance(info.get("members"), dict) else {}
+        briefs = {str(rel).lower(): m.get("pe") for rel, m in members.items()
+                  if isinstance(m, dict) and isinstance(m.get("pe"), dict)}
+        if bundle.entry:
+            briefs[bundle.entry.lower()] = pe_brief(static)
+        check_sys = as_bool(self.opt("check_system32", True), True)
+        best, groups = 0, []                            # groups: (severity, evidence lines) per candidate DLL
+        for f in bundle.files:
+            folder, _, base = f.path.lower().rpartition("/")
+            exes = folders.get(folder)
+            if not exes or f.category not in ("pe_dll", "pe_exe") or not base.endswith(_SIDELOAD_EXTS):
+                continue
+            if base in KNOWN_DLLS or _SIDELOAD_EXCLUDE_RE.match(base):
+                continue
+            brief = briefs.get(f.path.lower()) or {}
+            importers = [e.path for e in exes if base in (briefs.get(e.path.lower()) or {}).get("imports", ())]
+            signed = [p for p in importers if (briefs.get(p.lower()) or {}).get("signed")]
+            if base in SIDELOAD_DLLS:
+                sev, why = 6, "named like a Windows DLL that programs load from their own folder first"
+            elif check_sys and _in_system32(base):
+                sev, why = 5, "named like a Windows system DLL"
+            elif signed and brief and not brief.get("signed"):
+                sev, why = 4, f"unsigned DLL imported by the signed program {signed[0]}"
+            else:
+                continue
+            lines = [f"{f.path}: {why}"]
+            if importers and sev >= 5:
+                sev += 1
+                host = signed[0] if signed else importers[0]
+                lines.append(f"{host} imports {base}" + (" (signed program)" if signed else ""))
+            if brief.get("forwarded_exports"):
+                sev += 1
+                targets = ", ".join(brief.get("forward_targets") or []) or "another DLL"
+                lines.append(f"{f.path} forwards {brief['forwarded_exports']} export(s) to {targets} (proxy DLL)")
+            if f.hidden:
+                sev += 1
+                lines.append(f"{f.path} is a hidden file")
+            sev = min(8, sev)
+            best = max(best, sev)
+            groups.append((sev, lines))
+        # strongest candidate first (stable: file order otherwise) - the evidence is capped at a few lines
+        groups.sort(key=lambda g: -g[0])
+        evidence = [line for _sev, lines in groups for line in lines]
+        return [self._make(evidence, best)] if best else []

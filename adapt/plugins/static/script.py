@@ -19,9 +19,9 @@ from adapt.plugins.static._static_common import (DECODED_CONFIDENCE, add_iocs, a
                                                  extract_all)
 
 LANGUAGES = {"script_ps1": "powershell", "script_vbs": "vbscript", "script_js": "jscript", "script_bat": "batch",
-             "script_hta": "hta", "script_wsf": "wsf", "script_py": "python"}
+             "script_hta": "hta", "script_wsf": "wsf", "script_py": "python", "script_sct": "scriptlet"}
 STYLES = {"script_ps1": ("ps",), "script_vbs": ("vbs",), "script_js": ("js",), "script_bat": ("bat",),
-          "script_hta": ("vbs", "js"), "script_wsf": ("vbs", "js"), "script_py": ("py",)}
+          "script_hta": ("vbs", "js"), "script_wsf": ("vbs", "js"), "script_py": ("py",), "script_sct": ("js", "vbs")}
 INTERPRETERS = {"ps": "powershell.exe", "vbs": "wscript.exe", "js": "wscript.exe", "bat": "cmd.exe",
                 "py": "python.exe"}
 STYLE_LANGUAGE = {"ps": "powershell", "vbs": "vbscript", "js": "jscript", "bat": "batch", "py": "python"}
@@ -314,6 +314,8 @@ class ScriptAnalyzer(StaticAnalyzer):
         self._seen.add(key)
         if self._category == "script_hta" and depth == 0:
             interpreter = "mshta.exe"
+        elif self._category == "script_sct" and depth == 0:
+            interpreter = "regsvr32.exe"      # scriptlets run through scrobj.dll (regsvr32 /i:<file> scrobj.dll)
         else:
             interpreter = INTERPRETERS.get(styles[0], "")
         self._layers.append({

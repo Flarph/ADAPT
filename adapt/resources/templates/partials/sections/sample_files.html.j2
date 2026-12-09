@@ -1,0 +1,66 @@
+{% import "partials/macros.html.j2" as m with context %}
+{% set b = v.bundle() %}
+{% if not b %}
+{{ m.empty("This sample is a single file.") }}
+{% else %}
+<p class="muted small">These files were analysed together as one sample. {% if b.launched %}They were copied to the analysis folder with their folder structure, and the entry file (&#9733;) was started with every other file next to it.{% else %}When the sample is executed, they are copied to the analysis folder with their folder structure and the entry file (&#9733;) is started with every other file next to it.{% endif %} The other sections of this report describe the entry file and its run; the files with a static analysis of their own are listed here with their findings.</p>
+<div class="grid2">
+<div>
+<h3>Multi-file sample</h3>
+{{ m.kv_rows(b.rows) }}
+</div>
+<div>
+{% if b.archive_rows %}
+<h3>ZIP archive</h3>
+{{ m.kv_rows(b.archive_rows) }}
+{% endif %}
+{% if b.static_rows %}
+<h3>Static analysis of the other files</h3>
+{{ m.kv_rows(b.static_rows) }}
+{% endif %}
+</div>
+</div>
+<h3>Files</h3>
+{% if not b.files %}
+{{ m.empty("No file list was recorded.") }}
+{% else %}
+{% set tid = uid("t") %}
+{{ m.filter_box(tid, b.files|length) }}
+<div class="tw"><table class="data bundle-files" id="{{ tid }}">
+<thead><tr><th>File</th><th>Type</th><th>Size</th><th>Hashes</th><th>Own static analysis</th></tr></thead>
+<tbody>
+{% for f in b.files|cap(none, false) %}
+<tr{% if f.is_entry %} class="entry"{% endif %}>
+<td>{% if f.is_entry %}<span class="badge entry-badge" title="This file was started">&#9733; entry</span> {% endif %}<code>{{ f.path }}</code>{% if f.hidden %}<span class="tag" title="The hidden attribute was set on the original file">hidden</span>{% endif %}{% if f.note %}<div class="muted small">{{ f.note }}</div>{% endif %}</td>
+<td>{{ f.file_type }}{% if f.category %}<div class="muted small">{{ f.category }}</div>{% endif %}</td>
+<td>{{ f.size_text }}</td>
+<td class="mono small">{% if f.sha256 %}<div>SHA-256 {{ f.sha256 }}{{ m.copy_btn(f.sha256) }}</div>{% endif %}{% if f.md5 %}<div>MD5 {{ f.md5 }}</div>{% endif %}</td>
+<td>
+{% if f.is_entry %}<span class="muted">the main analysis - see the other sections</span>
+{% elif f.member %}
+{% set mb = f.member %}
+{% for x in mb.findings[:8] %}<div>{{ m.sev_badge(x.severity) }} {{ x.name or x.id }}</div>{% else %}<div class="muted small">no findings</div>{% endfor %}
+{% if mb.findings|length > 8 %}<div class="muted small">... {{ mb.findings|length - 8 }} more</div>{% endif %}
+<div class="muted small">{{ mb.iocs }} IOC{{ "s" if mb.iocs != 1 }}, {{ mb.commands }} command{{ "s" if mb.commands != 1 }}, {{ mb.errors }} error{{ "s" if mb.errors != 1 }}</div>
+{% if mb.rows %}<details class="raw"><summary>Plugins and details</summary>{{ m.kv_rows(mb.rows) }}</details>{% endif %}
+{% else %}<span class="muted">none</span>
+{% endif %}
+</td>
+</tr>
+{% endfor %}
+</tbody></table></div>
+{{ m.cap_notice(b.files|length) }}
+{% endif %}
+{% if b.skipped %}
+<h3>Not included <span class="cnt">{{ b.skipped|length }}</span></h3>
+{% set sid_t = uid("t") %}
+{{ m.filter_box(sid_t, b.skipped|length) }}
+<div class="tw"><table class="data bundle-skipped" id="{{ sid_t }}">
+<thead><tr><th>Path</th><th>Reason</th></tr></thead>
+<tbody>
+{% for s in b.skipped|cap(none, false) %}<tr><td><code>{{ s.path }}</code></td><td>{{ s.reason }}</td></tr>
+{% endfor %}
+</tbody></table></div>
+{{ m.cap_notice(b.skipped|length) }}
+{% endif %}
+{% endif %}

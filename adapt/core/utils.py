@@ -7,6 +7,7 @@ import ipaddress
 import math
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -185,8 +186,15 @@ def run_powershell(script: str, timeout: float = 120) -> CommandResult:
 # --------------------------------------------------------------------------
 
 
+#: names Windows reserves for devices - also with an extension ("nul.txt") on older versions
+_DEVICE_NAMES = frozenset({"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+                           *(f"LPT{i}" for i in range(1, 10))})
+
+
 def safe_filename(name: str, max_length: int = 80) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._") or "sample"
+    if cleaned.split(".", 1)[0].upper() in _DEVICE_NAMES:      # "nul" cannot be a file or folder name
+        cleaned = "_" + cleaned
     return cleaned[:max_length]
 
 
@@ -369,6 +377,49 @@ def user_agnostic_path(path: str) -> str:
     if m:
         return m.group(1)
     return path
+
+
+_REPARSE_POINT = 0x400            # FILE_ATTRIBUTE_REPARSE_POINT
+_NAME_SURROGATE = 0x20000000      # reparse tag bit of links: symbolic links, junctions, mount points
+FILE_ATTRIBUTE_HIDDEN = 0x2
+
+
+def is_link_entry(entry: os.DirEntry) -> bool:
+    """Symbolic link, directory junction or another reparse point that refers to a different path.
+
+    Reparse points that are ordinary data (OneDrive placeholders, deduplicated or compressed files) are not links.
+    """
+    if entry.is_symlink():
+        return True
+    is_junction = getattr(entry, "is_junction", None)       # Python 3.12+
+    if is_junction is not None and is_junction():
+        return True
+    st = entry.stat(follow_symlinks=False)
+    if not getattr(st, "st_file_attributes", 0) & _REPARSE_POINT:
+        return False
+    tag = getattr(st, "st_reparse_tag", 0)
+    return not tag or bool(tag & _NAME_SURROGATE)
+
+
+def is_link_stat(st: os.stat_result) -> bool:
+    """Like :func:`is_link_entry`, for the result of ``os.stat(path, follow_symlinks=False)``."""
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if not getattr(st, "st_file_attributes", 0) & _REPARSE_POINT:
+        return False
+    tag = getattr(st, "st_reparse_tag", 0)
+    return not tag or bool(tag & _NAME_SURROGATE)
+
+
+def is_hidden_entry(entry: os.DirEntry) -> bool:
+    """FILE_ATTRIBUTE_HIDDEN is set (Windows), or the name starts with a dot (elsewhere)."""
+    try:
+        attrs = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", None)
+    except OSError:
+        attrs = None
+    if attrs is not None:
+        return bool(attrs & FILE_ATTRIBUTE_HIDDEN)
+    return entry.name.startswith(".")
 
 
 def is_subpath(path: str, parent: str) -> bool:

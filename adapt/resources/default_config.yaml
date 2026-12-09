@@ -33,6 +33,18 @@ dynamic:
   cleanup_staging: true
   allow_physical_host: false     # refuse dynamic analysis outside a VM unless confirmed
 
+bundle:                          # samples made of several files (a folder, a set of files or a ZIP archive)
+  folder_mode: ask               # what a folder in the queue means: ask | bundle (one sample, the files belong
+                                 # together) | separate (every file is its own sample). CLI: --bundle / --separate
+  expand_archives: true          # treat a ZIP archive as a multi-file sample (extracted to the staging folder)
+  archive_passwords: [infected, malware, virus]   # tried for encrypted ZIP archives (ZipCrypto only)
+  max_files: 500                 # files per bundle (the rest is listed as skipped)
+  max_total_mb: 1024             # total size per bundle
+  max_depth: 12                  # sub-folder levels
+  max_static_members: 25         # files that get their own static pass besides the entry file
+  member_static_plugins: [hashes, fileinfo, pe, strings, script, yara_scan]   # plugins of that pass
+  member_signatures: true        # run the signatures on each of those files too (findings name the file)
+
 vm:                              # disposable VM for the dynamic phase (a fresh one per sample)
   mode: auto                     # auto   = use the VM on a physical computer when it is available
                                  # always = only ever run samples in the VM (skip the dynamic phase otherwise)

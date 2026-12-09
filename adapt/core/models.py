@@ -96,6 +96,54 @@ class Sample:
 
 
 @dataclass
+class BundleFile:
+    """One file of a multi-file sample (see :class:`SampleBundle`)."""
+
+    path: str                  # path relative to the bundle root, always with "/" separators
+    size: int = 0
+    md5: str = ""
+    sha1: str = ""
+    sha256: str = ""
+    file_type: str = ""
+    category: str = "unknown"
+    extension: str = ""
+    is_entry: bool = False     # the file ADAPT launches
+    hidden: bool = False       # FILE_ATTRIBUTE_HIDDEN was set on the original
+    analysed: bool = False     # received its own static pass
+    note: str = ""
+
+
+@dataclass
+class SampleBundle:
+    """A sample made of several files that belong together (a folder, a set of files, a ZIP).
+
+    ``report.sample`` always describes the *entry* file (the one that is launched);
+    the bundle lists every file that was copied next to it for the analysis.
+    """
+
+    name: str
+    root: str                  # folder the relative paths are based on
+    entry: str = ""            # relative path of the entry file
+    entry_reason: str = ""     # why that file was chosen
+    entry_confident: bool = True
+    files: list[BundleFile] = field(default_factory=list)
+    file_count: int = 0
+    total_size: int = 0
+    sha256: str = ""           # combined digest over (relative path, sha256) of every file
+    skipped: list[dict[str, Any]] = field(default_factory=list)   # {"path", "reason"}
+    source: str = "folder"     # folder | files | archive
+    archive: dict[str, Any] = field(default_factory=dict)         # set when source == "archive"
+
+    def file(self, rel: str) -> Optional[BundleFile]:
+        key = (rel or "").replace("\\", "/").strip("/").lower()
+        return next((f for f in self.files if f.path.lower() == key), None)
+
+    @property
+    def entry_file(self) -> Optional[BundleFile]:
+        return self.file(self.entry)
+
+
+@dataclass
 class ProcessInfo:
     pid: int
     ppid: int = 0
@@ -357,6 +405,7 @@ class AnalysisReport:
     plugin_status: dict[str, PluginStatus] = field(default_factory=dict)
     errors: list[dict[str, str]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    bundle: Optional[SampleBundle] = None   # set when the sample is made of several files
 
     def __post_init__(self) -> None:
         self._lock = threading.RLock()
@@ -666,7 +715,12 @@ def _convert(tp: Any, value: Any) -> Any:
     args = typing.get_args(tp)
     if origin is typing.Union:  # Optional[X]
         non_none = [a for a in args if a is not type(None)]
-        return _convert(non_none[0], value) if non_none else value
+        if not non_none:
+            return value
+        inner = non_none[0]
+        if isinstance(inner, type) and dataclasses.is_dataclass(inner) and not isinstance(value, (dict, inner)):
+            return None             # a damaged optional section (e.g. "bundle": "garbage") is dropped
+        return _convert(inner, value)
     if origin in (list, typing.List):
         inner = args[0] if args else Any
         return [_convert(inner, v) for v in (value or [])]

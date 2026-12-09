@@ -1,5 +1,6 @@
 <!DOCTYPE html>
 {% set verdict = r.verdict|verdict_cls %}
+{% set bundle = v.bundle() %}
 <html lang="en" data-theme="{{ theme }}">
 <head>
 <meta charset="utf-8">
@@ -7,7 +8,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-{{ nonce }}'; style-src 'unsafe-inline'; img-src 'self' data: file:; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="generator" content="ADAPT {{ tool_version }}">
-<title>ADAPT report - {{ r.sample.name }} - {{ verdict }}</title>
+<title>ADAPT report - {% if bundle %}{{ bundle.name }} (entry {{ r.sample.name }}){% else %}{{ r.sample.name }}{% endif %} - {{ verdict }}</title>
 <style>
 {% include "partials/style.css.j2" %}
 </style>
@@ -32,8 +33,14 @@
 <main>
 <header class="top">
 <div>
+{% if bundle %}
+<h1>{{ bundle.name or "Multi-file sample" }} <span class="muted small">multi-file sample, {{ bundle.file_count }} file{{ "s" if bundle.file_count != 1 }}</span></h1>
+<div class="sub">Entry file: <code>{{ bundle.entry or r.sample.name }}</code></div>
+<div class="sub mono">SHA-256 (entry file): {{ r.sample.sha256 or "n/a" }}</div>
+{% else %}
 <h1>{{ r.sample.name or "Unnamed sample" }}</h1>
 <div class="sub mono">SHA-256: {{ r.sample.sha256 or "n/a" }}</div>
+{% endif %}
 <div class="sub">{{ r.sample.file_type }}{% if r.sample.size %} - {{ r.sample.size|hsize }}{% endif %}</div>
 </div>
 <div class="verdict-box">

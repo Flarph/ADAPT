@@ -8,10 +8,17 @@ Safety: samples in the queue are never opened or executed by the GUI (only shown
 in Explorer); drops are accepted as *copy* only (a Shift-drag "move" could make
 Explorer delete the source file); dynamic analysis on a physical host needs an
 explicit confirmation that applies to the current run only and is never saved.
+
+Multi-file samples: a folder (or a group of selected files) can be queued as ONE sample
+whose files are analysed together (:class:`~adapt.core.bundle.BundleSpec`); the setting
+``bundle.folder_mode`` decides or the user is asked. The file that is launched is chosen
+automatically or with "Choose entry point..." in the queue's context menu.
 """
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import logging
 import os
 import sys
@@ -53,9 +60,11 @@ from PySide6.QtWidgets import (
 
 from adapt import APP_FULL_NAME, APP_NAME, __version__
 from adapt.core import paths
+from adapt.core.bundle import BundleError, BundleSpec
 from adapt.gui import theme
-from adapt.gui.dialogs import (GuideDialog, PluginsDialog, ReprocessDialog, ToolsDialog, ask_physical_host,
-                               environment_summary, find_plugin_guide, show_about)
+from adapt.gui.dialogs import (FOLDER_MODE_BUNDLE, FOLDER_MODE_SEPARATE, EntryPointDialog, GuideDialog, PluginsDialog,
+                               ReprocessDialog, ToolsDialog, ask_folder_mode, ask_physical_host, environment_summary,
+                               find_plugin_guide, show_about)
 from adapt.gui.report_view import ReportView
 from adapt.gui.settings_dialog import SettingsDialog, _guard_wheel
 from adapt.gui.tasks import run_in_background, wait_all
@@ -67,29 +76,33 @@ from adapt.gui.worker import ANSWER_CANCEL, MODE_REPROCESS, PipelineThread
 log = logging.getLogger("adapt.gui.main")
 
 try:
-    from adapt.cli import EXEC_METHODS, RULE_TYPES
+    from adapt.cli import RULE_TYPES
 except Exception:  # pragma: no cover - defensive
     RULE_TYPES = ("yara", "sigma", "snort")
-    EXEC_METHODS = ("auto", "direct", "shell", "rundll32", "regsvr32", "powershell", "wscript", "cscript", "cmd",
-                    "mshta", "msiexec", "python", "java")
 
 MAX_FOLDER_FILES = 10000
 RULE_TITLES = {"yara": "YARA", "sigma": "Sigma", "snort": "Snort"}
+#: tooltip text that replaces the short description of a launch method (adapt.core.executor.METHODS)
 METHOD_HINTS = {
-    "auto": "Choose from the file type (EXE direct, DLL via rundll32, scripts via their interpreter, ...)",
-    "direct": "Start the executable directly",
-    "shell": "Open through the Windows shell (like a double-click)",
-    "rundll32": "DLL: rundll32.exe <dll>,<export>",
-    "regsvr32": "DLL / COM server: regsvr32.exe /s <dll>",
-    "powershell": "PowerShell script",
-    "wscript": "VBScript / JScript with wscript.exe",
-    "cscript": "VBScript / JScript with cscript.exe (console)",
-    "cmd": "Batch file with cmd.exe /c",
-    "mshta": "HTML application with mshta.exe",
-    "msiexec": "Windows Installer package with msiexec.exe",
-    "python": "Python script",
-    "java": "Java archive (java -jar)",
+    "auto": ("Chosen from the file type: programs run directly; DLLs through rundll32, regsvr32, control or a "
+             ".NET loader depending on their exports; scripts through their interpreter; MSI packages through "
+             "msiexec; registry and INF files are imported/installed; disk images are mounted and the program "
+             "inside is started. The complete table: adapt-cli methods"),
 }
+
+
+def method_choices() -> list[tuple[str, str]]:
+    """``(name, tooltip)`` of every launch method, including methods registered by plugins."""
+    try:
+        from adapt.core import executor
+
+        methods = dict(executor.METHODS)
+    except Exception:  # pragma: no cover - defensive
+        methods = {"auto": "Choose from the file type", "direct": "Run the executable"}
+    return [(name, METHOD_HINTS.get(name) or str(description or name)) for name, description in methods.items()]
+
+
+EXEC_METHODS = tuple(name for name, _hint in method_choices())  # built-in methods (compatibility)
 
 STATUS_QUEUED = "queued"
 STATUS_RUNNING = "running"
@@ -158,22 +171,45 @@ def _discover_plugins(config):
     return manager
 
 
+def _inspect_bundle(spec: BundleSpec, config) -> tuple:
+    """Hash and identify the files of a multi-file sample WITHOUT an explicit entry file (worker thread):
+    ``(SampleBundle with the automatic entry choice, ranked entry candidates)``. Nothing is executed."""
+    from adapt.core import bundle as bundles
+
+    sample, _warnings = bundles.collect(spec, bundles.CollectLimits.from_config(config))
+    return sample, bundles.rank_entries(sample.files, Path(sample.root))
+
+
 # ==========================================================================
 # sample queue
 # ==========================================================================
 
 
 class SampleEntry:
-    """One file in the queue and the state of its latest analysis."""
+    """One queued sample and the state of its latest analysis.
 
-    def __init__(self, path: str):
-        self.path = os.path.abspath(path)
-        self.key = path_key(self.path)
-        self.name = os.path.basename(self.path) or self.path
-        try:
-            self.size: Optional[int] = os.path.getsize(self.path)
-        except OSError:
-            self.size = None
+    A sample is a file - or several files analysed together (``spec``: a folder or a group of files, see
+    :class:`~adapt.core.bundle.BundleSpec`); then ``path`` is the folder that holds them.
+    """
+
+    def __init__(self, path: str, spec: Optional[BundleSpec] = None, *, file_count: int = 0,
+                 size: Optional[int] = None):
+        self.spec = spec
+        self.path = os.path.abspath(spec.root if spec is not None else path)
+        #: identity of the sample's location - what the pipeline reports as "source"
+        self.match_key = path_key(self.path)
+        self.key = self.match_key
+        if spec is not None and spec.files:  # a group of files: the same folder may hold other groups
+            listed = "\n".join(sorted(f.lower() for f in spec.files))
+            self.key += "|" + hashlib.sha256(listed.encode("utf-8", "replace")).hexdigest()[:12]
+        self.name = (spec.display_name if spec is not None else "") or os.path.basename(self.path) or self.path
+        self.file_count = 1 if spec is None else int(file_count or len(spec.files) or 0)
+        if size is None and spec is None:
+            try:
+                size = os.path.getsize(self.path)
+            except OSError:
+                size = None
+        self.size: Optional[int] = size
         self.item: Optional[QTreeWidgetItem] = None
         self.reset()
 
@@ -186,6 +222,50 @@ class SampleEntry:
         self.html_report = ""
         self.error = ""
         self.report_obj: Any = None
+        self.resolved_entry = ""  # file the latest analysis launched (multi-file samples)
+        self.resolved_files = 0  # files of the latest analysis (a ZIP archive is unpacked into several)
+
+    # ------------------------------------------------------------ multi-file samples
+    @property
+    def is_bundle(self) -> bool:
+        return self.spec is not None
+
+    def exists(self) -> bool:
+        return os.path.isdir(self.path) if self.spec is not None else os.path.isfile(self.path)
+
+    def sample_input(self) -> Any:
+        """What the pipeline analyses: the file path, or a copy of the multi-file sample's spec."""
+        if self.spec is None:
+            return self.path
+        return dataclasses.replace(self.spec, files=list(self.spec.files), archive=dict(self.spec.archive or {}))
+
+    def display_name(self) -> str:
+        if self.spec is None:
+            return self.name
+        count = self.file_count
+        return f"{self.name} ({count} file{'' if count == 1 else 's'})" if count else f"{self.name} (folder)"
+
+    def tooltip(self) -> str:
+        lines = [self.path]
+        spec = self.spec
+        if spec is None:
+            if self.resolved_files > 1:
+                lines.append(f"Unpacked and analysed as one sample of {self.resolved_files} files"
+                             + (f" \u2013 entry file: {self.resolved_entry}" if self.resolved_entry else ""))
+            return "\n".join(lines)
+        if spec.files:
+            shown = ", ".join(spec.files[:8]) + (", \u2026" if len(spec.files) > 8 else "")
+            lines.append(f"{len(spec.files)} selected files analysed together as one sample: {shown}")
+        else:
+            what = f"{self.file_count} files" if self.file_count else "The files"
+            lines.append(f"{what} of this folder (including sub-folders) analysed together as one sample")
+        if spec.entry:
+            lines.append(f"Entry file: {spec.entry} (chosen)")
+        else:
+            lines.append("Entry file: chosen automatically"
+                         + (f" \u2013 latest analysis: {self.resolved_entry}" if self.resolved_entry else ""))
+        lines.append("Right-click \u2192 Choose entry point\u2026 to launch another file")
+        return "\n".join(lines)
 
     @property
     def report_path(self) -> str:
@@ -207,7 +287,7 @@ class SampleEntry:
         if self.status == STATUS_ERROR:
             return f"error: {self.error}" if self.error else "error"
         if self.status == STATUS_MISSING:
-            return "file not found"
+            return "folder not found" if self.spec is not None else "file not found"
         return "queued"
 
     def color_key(self) -> Optional[str]:
@@ -377,16 +457,16 @@ class OptionsPanel(QWidget):
         self.baseline_spin.setToolTip("Record background activity before launching the sample, so it can be "
                                       "filtered as noise [dynamic.baseline_seconds]")
         self.method_combo = QComboBox()
-        for method in EXEC_METHODS:
-            self.method_combo.addItem(method, method)
-            self.method_combo.setItemData(self.method_combo.count() - 1, METHOD_HINTS.get(method, method),
-                                          Qt.ItemDataRole.ToolTipRole)
-        self.method_combo.setToolTip("How the sample is started")
+        self.refresh_methods()
+        self.method_combo.currentIndexChanged.connect(self._update_method_tip)
         self.arguments_edit = QLineEdit()
         self.arguments_edit.setPlaceholderText("optional command-line arguments")
         self.arguments_edit.setClearButtonEnabled(True)
         self.dll_export_edit = QLineEdit()
-        self.dll_export_edit.setPlaceholderText("DLL export to call (rundll32), optional")
+        self.dll_export_edit.setPlaceholderText("DLL export, .NET method or INF section \u2013 optional")
+        self.dll_export_edit.setToolTip("rundll32: the DLL export to call (default: chosen from the exports); "
+                                        "dotnet: the method to invoke (Namespace.Class.Method); inf: the section "
+                                        "to install")
         self.dll_export_edit.setClearButtonEnabled(True)
         for widget in (self.timeout_spin, self.baseline_spin, self.method_combo):
             _guard_wheel(widget)
@@ -396,7 +476,7 @@ class OptionsPanel(QWidget):
         dyn_form.addRow("Baseline:", self.baseline_spin)
         dyn_form.addRow("Method:", self.method_combo)
         dyn_form.addRow("Arguments:", self.arguments_edit)
-        dyn_form.addRow("DLL export:", self.dll_export_edit)
+        dyn_form.addRow("Export:", self.dll_export_edit)
         self.dynamic_box = QGroupBox("Dynamic analysis")
         self.dynamic_box.setLayout(dyn_form)
 
@@ -476,6 +556,27 @@ class OptionsPanel(QWidget):
             if loader is not None:
                 loader()
         self._update_state()
+
+    def refresh_methods(self) -> None:
+        """(Re)fill the launch methods, keeping the selection - plugins can add methods
+        (:func:`adapt.core.executor.register_method`)."""
+        combo = self.method_combo
+        current = str(combo.currentData() or "auto")
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            for name, hint in method_choices():
+                combo.addItem(name, name)
+                combo.setItemData(combo.count() - 1, hint, Qt.ItemDataRole.ToolTipRole)
+            combo.setCurrentIndex(max(0, combo.findData(current)))
+        finally:
+            combo.blockSignals(False)
+        self._update_method_tip()
+
+    def _update_method_tip(self, *_args) -> None:
+        hint = str(self.method_combo.currentData(Qt.ItemDataRole.ToolTipRole) or "")
+        self.method_combo.setToolTip("How the sample (the entry file of a multi-file sample) is started"
+                                     + (f":\n{hint}" if hint else ""))
 
     def set_environment(self, environment: Any) -> None:
         self.environment = environment
@@ -632,6 +733,7 @@ class MainWindow(QMainWindow):
         self._last_browse_dir = ""
         self._guide_dialog: Any = None
         self._last_menu: Optional[QMenu] = None
+        self._pending_drop: list[str] = []
         self._splitter_fitted = False
         self._splitter_user_sized = False
 
@@ -666,7 +768,7 @@ class MainWindow(QMainWindow):
         style = self.style()
         # ---------------- sample queue
         self.queue = QueueWidget()
-        self.queue.paths_dropped.connect(self.add_paths)
+        self.queue.paths_dropped.connect(self._defer_add)
         self.queue.delete_requested.connect(self.remove_selected)
         self.queue.itemSelectionChanged.connect(self._on_queue_selection)
         self.queue.itemActivated.connect(self._on_queue_activated)
@@ -677,7 +779,9 @@ class MainWindow(QMainWindow):
         self.add_files_button.clicked.connect(self.add_files_dialog)
         self.add_folder_button = QPushButton("Add folder\u2026")
         self.add_folder_button.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_DirIcon))
-        self.add_folder_button.setToolTip("Add every file of a folder (recursively) to the queue")
+        self.add_folder_button.setToolTip("Add a folder to the queue: its files are analysed together as one sample "
+                                          "(e.g. a program and the DLLs it loads) or each on its own - you are "
+                                          "asked (Settings \u2192 General \u2192 Multi-file samples)")
         self.add_folder_button.clicked.connect(self.add_folder_dialog)
         self.remove_button = QPushButton("Remove")
         self.remove_button.setToolTip("Remove the selected samples from the queue (Del)")
@@ -815,7 +919,8 @@ class MainWindow(QMainWindow):
                                              QKeySequence.StandardKey.Open, "Add sample files to the queue",
                                              sp.SP_FileIcon)
         self.add_folder_action = self._action(file_menu, "Add f&older\u2026", self.add_folder_dialog,
-                                              "Ctrl+Shift+O", "Add every file of a folder", sp.SP_DirIcon)
+                                              "Ctrl+Shift+O", "Add a folder: its files together as one sample or "
+                                              "each on its own", sp.SP_DirIcon)
         file_menu.addSeparator()
         self.open_report_action = self._action(file_menu, "Open &report.json\u2026", self.open_report_dialog,
                                                "Ctrl+R", "Show an existing ADAPT report",
@@ -995,6 +1100,7 @@ class MainWindow(QMainWindow):
         self.plugin_load_errors = list(getattr(manager, "load_errors", None) or [])
         for error in self.plugin_load_errors:
             self.log_view.append_message(f"Plugin load error - {_load_error_text(error)}", "ERROR")
+        self.options.refresh_methods()  # plugins may have registered launch methods
         self._update_status_bar()
         self.plugins_ready.emit(manager)
 
@@ -1047,13 +1153,19 @@ class MainWindow(QMainWindow):
             self.plugins_button.setToolTip(tip)
 
     # ================================================================== queue management
-    def add_paths(self, paths_in: Any) -> int:
-        """Add files and folders (recursively, at most MAX_FOLDER_FILES files each) to the queue."""
+    def add_paths(self, paths_in: Any, folder_mode: Optional[str] = None) -> int:
+        """Add files and folders to the queue; returns the number of queue entries added.
+
+        A folder with several files becomes ONE multi-file sample (``folder_mode`` "bundle": the files are
+        analysed side by side and the entry file is launched) or one sample per file, sub-folders included
+        ("separate", at most MAX_FOLDER_FILES files). Without ``folder_mode`` the setting ``bundle.folder_mode``
+        decides; "ask" asks once per call. A folder holding a single file adds that file.
+        """
         if isinstance(paths_in, (str, os.PathLike)):
             paths_in = [paths_in]
-        added = 0
+        items: list[tuple[str, list[str]]] = []  # (file, []) or (folder, its files)
         missing: list[str] = []
-        truncated: list[str] = []
+        empty: list[str] = []
         for raw in paths_in or []:
             path = _clean_path(raw)
             if not path:
@@ -1061,19 +1173,44 @@ class MainWindow(QMainWindow):
             path = os.path.abspath(path)
             if os.path.isdir(path):
                 files = self._folder_files(path)
-                if len(files) >= MAX_FOLDER_FILES:
-                    truncated.append(path)
-                for file_path in files:
-                    added += self._add_file(file_path)
+                if not files:
+                    empty.append(path)
+                elif len(files) == 1:
+                    items.append((files[0], []))  # nothing to keep together
+                else:
+                    items.append((path, files))
             elif os.path.isfile(path):
-                added += self._add_file(path)
+                items.append((path, []))
             else:
                 missing.append(path)
+        folders = [(path, len(files)) for path, files in items if files]
+        mode = self._folder_mode(folder_mode, folders) if folders else ""
+        limit = max(1, _int(self.config.get("bundle.max_files", 500), 500))
+        added = 0
+        not_added = 0
+        for path, files in items:
+            if not files:
+                added += self._add_file(path)
+            elif mode == FOLDER_MODE_BUNDLE:
+                added += self._add_bundle(BundleSpec(root=path, source="folder"), files)
+                if len(files) > limit:
+                    self.log_view.append_message(
+                        f"{path} contains {len(files)}{'+' if len(files) >= MAX_FOLDER_FILES else ''} files - only "
+                        f"the first {limit} are analysed together (setting bundle.max_files)", "WARNING")
+            elif mode == FOLDER_MODE_SEPARATE:
+                for file_path in files:
+                    added += self._add_file(file_path)
+                if len(files) >= MAX_FOLDER_FILES:
+                    self.log_view.append_message(f"Folder {path} contains more than {MAX_FOLDER_FILES} files - only "
+                                                 f"the first {MAX_FOLDER_FILES} were added", "WARNING")
+            else:
+                not_added += 1
         for path in missing:
             self.log_view.append_message(f"Not found, not added: {path}", "WARNING")
-        for path in truncated:
-            self.log_view.append_message(f"Folder {path} contains more than {MAX_FOLDER_FILES} files - only the "
-                                         f"first {MAX_FOLDER_FILES} were added", "WARNING")
+        for path in empty:
+            self.log_view.append_message(f"Folder is empty, not added: {path}", "WARNING")
+        if not_added:
+            self.log_view.append_message(f"{not_added} folder(s) not added (cancelled)", "INFO")
         if added:
             self.statusBar().showMessage(f"{added} sample(s) added to the queue", 4000)
         elif missing:
@@ -1081,6 +1218,35 @@ class MainWindow(QMainWindow):
         self._refresh_summary()
         self._update_actions()
         return added
+
+    def _folder_mode(self, requested: Optional[str], folders: list[tuple[str, int]]) -> str:
+        """How folders with several files are queued: "bundle", "separate" or "" (the user cancelled)."""
+        mode = str(requested or self.config.get("bundle.folder_mode", "ask") or "ask").strip().lower()
+        if mode in (FOLDER_MODE_BUNDLE, FOLDER_MODE_SEPARATE):
+            return mode
+        answer, remember = ask_folder_mode(self, folders)
+        if answer and remember:
+            try:
+                self.config.set("bundle.folder_mode", answer)
+                self.config.save()
+            except Exception as exc:  # noqa: BLE001 - keep the GUI alive
+                self.log_view.append_message(f"Could not save the setting bundle.folder_mode: {exc}", "WARNING")
+            else:
+                how = "as one multi-file sample" if answer == FOLDER_MODE_BUNDLE else "file by file"
+                self.log_view.append_message(f"Folders are now always added {how} (Settings \u2192 General \u2192 "
+                                             "Multi-file samples)", "INFO")
+        return answer
+
+    def _defer_add(self, paths: Any) -> None:
+        """Add dropped paths once the drop has finished - a question about folders must not block the drag
+        source (Explorer) while it is open."""
+        self._pending_drop.extend(str(p) for p in (paths or []))
+        QTimer.singleShot(0, self._add_pending_drop)
+
+    def _add_pending_drop(self) -> None:
+        paths, self._pending_drop = self._pending_drop, []
+        if paths:
+            self.add_paths(paths)
 
     @staticmethod
     def _folder_files(folder: str) -> list[str]:
@@ -1095,25 +1261,46 @@ class MainWindow(QMainWindow):
                         return files
         return files
 
-    def _add_file(self, path: str) -> int:
-        entry = SampleEntry(path)
+    def _add_entry(self, entry: SampleEntry, position: Optional[int] = None) -> int:
+        """Append (or insert at ``position``) a queue entry; 0 when the sample is already queued."""
         if entry.key in self._entry_keys:
             return 0
         item = QTreeWidgetItem()
-        item.setText(0, entry.name)
+        folder = os.path.dirname(entry.path)
         item.setText(3, human_size(entry.size) if entry.size is not None else "")
-        item.setText(4, os.path.dirname(entry.path))
-        item.setToolTip(0, entry.path)
-        item.setToolTip(4, os.path.dirname(entry.path))
+        item.setText(4, folder)
+        item.setToolTip(4, folder)
+        if entry.is_bundle:
+            item.setIcon(0, self.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon))
         item.setTextAlignment(2, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         item.setTextAlignment(3, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         item.setData(0, Qt.ItemDataRole.UserRole, entry.key)
         entry.item = item
-        self.queue.addTopLevelItem(item)
-        self.entries.append(entry)
+        if position is None or not 0 <= position < len(self.entries):
+            self.queue.addTopLevelItem(item)
+            self.entries.append(entry)
+        else:
+            self.queue.insertTopLevelItem(position, item)
+            self.entries.insert(position, entry)
         self._entry_keys[entry.key] = entry
         self._refresh_entry(entry)
         return 1
+
+    def _add_file(self, path: str, position: Optional[int] = None) -> int:
+        return self._add_entry(SampleEntry(path), position)
+
+    def _add_bundle(self, spec: BundleSpec, files: Optional[list[str]] = None,
+                    position: Optional[int] = None) -> int:
+        """Queue several files as ONE sample; ``files`` (absolute paths) only provide the count and size shown."""
+        files = list(files or [])
+        size = 0
+        for path in files:
+            try:
+                size += os.path.getsize(path)
+            except OSError:
+                pass
+        entry = SampleEntry(spec.root, spec, file_count=len(files), size=size if files else None)
+        return self._add_entry(entry, position)
 
     def add_files_dialog(self) -> None:
         files, _filter = QFileDialog.getOpenFileNames(self, "Add samples", self._last_dir(),
@@ -1179,6 +1366,8 @@ class MainWindow(QMainWindow):
         item = entry.item
         if item is None:
             return
+        item.setText(0, entry.display_name())
+        item.setToolTip(0, entry.tooltip())
         item.setText(1, entry.status_text())
         item.setToolTip(1, entry.status_text() + (f"\n{entry.output_dir}" if entry.output_dir else ""))
         score = entry.score
@@ -1200,7 +1389,8 @@ class MainWindow(QMainWindow):
         if not total:
             self.queue_summary.setText("Queue empty")
             return
-        parts = [f"{total} sample(s)"]
+        bundles = sum(1 for e in self.entries if e.is_bundle)
+        parts = [f"{total} sample(s)" + (f" ({bundles} multi-file)" if bundles else "")]
         for status, label in ((STATUS_QUEUED, "queued"), (STATUS_RUNNING, "running"), (STATUS_DONE, "done"),
                               (STATUS_CANCELLED, "cancelled"), (STATUS_ERROR, "failed"),
                               (STATUS_MISSING, "missing")):
@@ -1229,11 +1419,26 @@ class MainWindow(QMainWindow):
             folder.setEnabled(bool(entry.output_dir) and os.path.isdir(entry.output_dir))
             folder.triggered.connect(lambda *_a, e=entry: open_local_path(e.output_dir))
             menu.addSeparator()
-            reveal = menu.addAction("Show sample in Explorer")
+            if entry.is_bundle:
+                editable = not self._in_active_run(entry)
+                choose = menu.addAction("Choose entry point\u2026")
+                choose.setToolTip("Choose the file of this multi-file sample that is launched")
+                choose.setEnabled(editable)
+                choose.triggered.connect(lambda *_a, e=entry: self.choose_entry_point(e))
+                split = menu.addAction("Analyse the files separately")
+                split.setEnabled(editable)
+                split.triggered.connect(lambda *_a, e=entry: self.split_bundle(e))
+                reveal = menu.addAction("Show folder in Explorer")
+            else:
+                reveal = menu.addAction("Show sample in Explorer")
             reveal.triggered.connect(lambda *_a, e=entry: reveal_in_explorer(e.path))
             copy = menu.addAction("Copy path")
             copy.triggered.connect(lambda *_a, e=entry: copy_to_clipboard(e.path))
             menu.addSeparator()
+        groupable = self._groupable_selection()
+        if len(groupable) >= 2:
+            group = menu.addAction(f"Analyse the {len(groupable)} selected files together as one sample")
+            group.triggered.connect(self.group_selected)
         again = menu.addAction("Analyse selected again")
         again.setEnabled(bool(self.entries))
         again.triggered.connect(self.requeue_selected)
@@ -1248,6 +1453,103 @@ class MainWindow(QMainWindow):
             return
         menu.exec(self.queue.viewport().mapToGlobal(pos))
         menu.deleteLater()
+
+    # ------------------------------------------------------------ multi-file samples
+    def _groupable_selection(self) -> list[SampleEntry]:
+        """Selected single files that can be combined into one multi-file sample."""
+        return [e for e in self.selected_entries() if not e.is_bundle and not self._in_active_run(e)]
+
+    def group_selected(self) -> int:
+        """Combine the selected files into ONE multi-file sample (root: their deepest common folder)."""
+        chosen = self._groupable_selection()
+        if len(chosen) < 2:
+            return 0
+        try:
+            spec = BundleSpec.from_files([e.path for e in chosen])
+        except BundleError as exc:
+            show_message(self, "Cannot analyse the files together", f"{str(exc).capitalize()}.", "warning")
+            return 0
+        entry = SampleEntry(spec.root, spec, file_count=len(chosen), size=sum(e.size or 0 for e in chosen))
+        if entry.key in self._entry_keys:
+            show_message(self, "Already queued", "These files are already queued as one sample.")
+            return 0
+        position = min(self.entries.index(e) for e in chosen)
+        self._remove_entries(chosen)
+        added = self._add_entry(entry, position)
+        self.queue.clearSelection()
+        if entry.item is not None:
+            entry.item.setSelected(True)
+        self.log_view.append_message(f"{len(chosen)} files are analysed together as one sample: "
+                                     f"{entry.display_name()} in {entry.path}", "INFO")
+        self._refresh_summary()
+        self._update_actions()
+        return added
+
+    def split_bundle(self, entry: SampleEntry) -> int:
+        """Replace a multi-file sample by one queue entry per file (at the same position)."""
+        if entry.spec is None or entry not in self.entries or self._in_active_run(entry):
+            return 0
+        if entry.spec.files:
+            files = [os.path.join(entry.path, *rel.split("/")) for rel in entry.spec.files]
+        else:
+            files = self._folder_files(entry.path)
+        files = [f for f in files if os.path.isfile(f)]
+        if not files:
+            show_message(self, "No files", f"No files were found in {entry.path}.", "warning")
+            return 0
+        position = self.entries.index(entry)
+        self._remove_entries([entry])
+        added = 0
+        for path in files:
+            added += self._add_file(path, position + added)
+        self.log_view.append_message(f"{entry.display_name()} split into {added} sample(s)", "INFO")
+        self._refresh_summary()
+        self._update_actions()
+        return added
+
+    def choose_entry_point(self, entry: SampleEntry) -> None:
+        """Let the user choose the file of a multi-file sample that is launched (the files are inspected in a
+        background thread first; nothing is executed)."""
+        if entry.spec is None or self._in_active_run(entry):
+            return
+        if not entry.exists():
+            show_message(self, "Folder not found", f"{entry.path} does not exist.", "warning")
+            return
+        self.statusBar().showMessage(f"Inspecting the files of {entry.name}\u2026", 4000)
+        run_in_background(_inspect_bundle, dataclasses.replace(entry.spec, entry=""), self.config.copy(),
+                          on_result=lambda result, e=entry: self._show_entry_dialog(e, result),
+                          on_error=lambda error, e=entry: self._inspect_failed(e, error),
+                          owner=self, name="inspect-bundle")
+
+    def _inspect_failed(self, entry: SampleEntry, error: Any) -> None:
+        self.log_view.append_message(f"Cannot inspect {entry.path}: {error}", "WARNING")
+        show_message(self, "Cannot inspect the sample", f"The files of {entry.name} could not be read.", "warning",
+                     details=str(error))
+
+    def _show_entry_dialog(self, entry: SampleEntry, result: Any) -> None:
+        if entry not in self.entries or entry.spec is None or self._in_active_run(entry):
+            return  # removed or started meanwhile
+        bundle, ranked = result
+        dialog = EntryPointDialog(bundle, ranked, current=entry.spec.entry, parent=self)
+        dialog.accepted.connect(lambda e=entry, d=dialog: self.set_entry_point(e, d.selected_entry()))
+        self._exec_dialog(dialog)
+
+    def set_entry_point(self, entry: SampleEntry, rel: str) -> None:
+        """Launch ``rel`` (path inside the multi-file sample; "" = chosen automatically) in the next analysis."""
+        if entry.spec is None or self._in_active_run(entry):
+            return
+        rel = str(rel or "").replace("\\", "/").strip("/")
+        if rel == entry.spec.entry:
+            return
+        entry.spec = dataclasses.replace(entry.spec, entry=rel)
+        if entry.status != STATUS_QUEUED:
+            entry.reset()  # another entry file means another analysis
+        entry.resolved_entry = ""
+        self._refresh_entry(entry)
+        self._refresh_summary()
+        self._update_actions()
+        self.log_view.append_message(f"{entry.display_name()}: entry file "
+                                     f"{rel or 'chosen automatically'}", "INFO")
 
     # ================================================================== window drag & drop
     def dragEnterEvent(self, event) -> None:  # noqa: N802
@@ -1270,7 +1572,7 @@ class MainWindow(QMainWindow):
         if len(dropped) == 1 and dropped[0].lower().endswith(".json") and os.path.isfile(dropped[0]):
             self.open_report_file(dropped[0])  # a dropped report.json is opened, not analysed
         else:
-            self.add_paths(dropped)
+            self._defer_add(dropped)
 
     # ================================================================== view / theme
     def show_live_tab(self) -> None:
@@ -1333,19 +1635,22 @@ class MainWindow(QMainWindow):
             return
         runnable: list[SampleEntry] = []
         for entry in entries:
-            if os.path.isfile(entry.path):
+            if entry.exists():
                 runnable.append(entry)
             else:
                 entry.status = STATUS_MISSING
                 self._refresh_entry(entry)
-                self.log_view.append_message(f"Sample not found, skipped: {entry.path}", "WARNING")
+                what = "Folder" if entry.is_bundle else "Sample"
+                self.log_view.append_message(f"{what} not found, skipped: {entry.path}", "WARNING")
         self._refresh_summary()
         if not runnable:
             return
         self._run_entries = runnable
         mode = "static + dynamic" if options.static and options.dynamic else "dynamic" if options.dynamic else "static"
-        self.log_view.append_message(f"Starting {mode} analysis of {len(runnable)} sample(s)", "INFO")
-        worker = PipelineThread.for_analysis(self.config, [e.path for e in runnable], options)
+        bundles = sum(1 for e in runnable if e.is_bundle)
+        extra = f" ({bundles} multi-file)" if bundles else ""
+        self.log_view.append_message(f"Starting {mode} analysis of {len(runnable)} sample(s){extra}", "INFO")
+        worker = PipelineThread.for_analysis(self.config, [e.sample_input() for e in runnable], options)
         self._start_worker(worker, "analyze")
 
     def stop_analysis(self) -> None:
@@ -1409,25 +1714,26 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ worker signal handlers (GUI thread)
     def _entry_for(self, payload: Any) -> Optional[SampleEntry]:
+        """The queue entry a worker event is about: by the index in the run, else by location or name."""
         if not isinstance(payload, dict):
             return None
         entries = self._run_entries
-        path = str(payload.get("path") or "")
-        key = path_key(path) if path else ""
+        # "source": the file / folder / archive that was queued; "path": the (entry) file that was analysed
+        keys = {path_key(str(payload[k])) for k in ("source", "path") if payload.get(k)}
         index = payload.get("sample_index")
         if isinstance(index, int) and 0 <= index < len(entries):
             entry = entries[index]
-            if not key or entry.key == key:
+            if not keys or entry.match_key in keys:
                 return entry
-        if key:
+        if keys:
             for entry in entries:
-                if entry.key == key:
+                if entry.match_key in keys:
                     return entry
-        name = str(payload.get("name") or payload.get("sample") or "")
-        if name:
-            for entry in entries:
-                if entry.name == name:
-                    return entry
+        for name in (payload.get("bundle"), payload.get("name"), payload.get("sample")):
+            if name:
+                for entry in entries:
+                    if entry.name == str(name):
+                        return entry
         return None
 
     def _on_log(self, payload: Any) -> None:
@@ -1460,12 +1766,20 @@ class MainWindow(QMainWindow):
         payload = payload if isinstance(payload, dict) else {}
         count = max(1, _int(payload.get("sample_count"), 1))
         index = _int(payload.get("sample_index"), 0)
-        name = str(payload.get("name") or (entry.name if entry else ""))
-        self.sample_label.setText(f"Analysing {name}" + (f"  ({index + 1} of {count})" if count > 1 else ""))
+        name = str(payload.get("bundle") or payload.get("name") or (entry.name if entry else ""))
+        detail = ""
+        if payload.get("bundle"):
+            launched = str(payload.get("entry") or "")
+            detail = (f" \u2013 {_int(payload.get('file_count'), 0)} files, "
+                      + (f"entry {launched}" if launched else "no launchable file"))
+        self.sample_label.setText(f"Analysing {name}{detail}" + (f"  ({index + 1} of {count})" if count > 1 else ""))
         if entry is not None:
             entry.status = STATUS_RUNNING
             entry.stage = ""
             entry.output_dir = str(payload.get("output_dir") or "")
+            if payload.get("bundle"):
+                entry.resolved_entry = str(payload.get("entry") or "")
+                entry.resolved_files = _int(payload.get("file_count"), 0)
             self._refresh_entry(entry)
             self._refresh_summary()
 
@@ -1486,7 +1800,8 @@ class MainWindow(QMainWindow):
         self._refresh_summary()
         self._update_actions()
         if len(self._run_entries) > 1:
-            self.log_view.append_message(f"{entry.name}: {entry.status_text()} (score {entry.score})", "INFO")
+            self.log_view.append_message(f"{entry.display_name()}: {entry.status_text()} (score {entry.score})",
+                                         "INFO")
 
     def _on_batch_finished(self, payload: Any) -> None:
         self.event_counts["batch_finished"] += 1
@@ -1538,6 +1853,9 @@ class MainWindow(QMainWindow):
             elif entry.status == STATUS_QUEUED and (cancelled or error):
                 entry.status = STATUS_CANCELLED if cancelled else STATUS_ERROR
                 entry.error = "" if cancelled else str(error or "")
+            elif entry.status == STATUS_QUEUED:
+                entry.status = STATUS_ERROR  # the pipeline could not open it (e.g. no readable file) - see the log
+                entry.error = "not analysed (see the log)"
             self._refresh_entry(entry)
         self._refresh_summary()
         finished = [e for e in self._run_entries if e.status in (STATUS_DONE, STATUS_CANCELLED) and e.output_dir]
@@ -1694,6 +2012,10 @@ class MainWindow(QMainWindow):
         index = self.tabs.indexOf(self.report_view)
         sample = (data or {}).get("sample") if isinstance(data, dict) else None
         name = str((sample or {}).get("name") or "") if isinstance(sample, dict) else ""
+        bundle = data.get("bundle") if isinstance(data, dict) else None
+        if isinstance(bundle, dict) and bundle.get("name"):
+            count = _int(bundle.get("file_count"), 0) or len(bundle.get("files") or [])
+            name = f"{bundle['name']} ({count} files)" if count else str(bundle["name"])
         self.tabs.setTabText(index, f"Report \u2013 {name}" if name else "Report")
 
     # ================================================================== dialogs

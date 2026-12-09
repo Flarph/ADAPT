@@ -1,4 +1,5 @@
-"""Secondary dialogs: physical-host warning, tools, plugins, about, plugin guide and re-processing."""
+"""Secondary dialogs: physical-host warning, tools, plugins, about, plugin guide, re-processing and the
+questions about multi-file samples (folder mode, entry point)."""
 
 from __future__ import annotations
 
@@ -10,6 +11,7 @@ from typing import Any, Optional
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QDialog,
     QDialogButtonBox,
@@ -21,6 +23,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QRadioButton,
     QSplitter,
     QStyle,
     QTabWidget,
@@ -33,8 +36,8 @@ from adapt.core import paths
 from adapt.gui import theme
 from adapt.gui.tasks import run_in_background
 from adapt.gui.toolscan import ToolResults, detect_tools
-from adapt.gui.widgets import (Column, DataTable, PathEdit, is_offscreen, muted_label, reveal_in_explorer,
-                               show_message)
+from adapt.gui.widgets import (Column, DataTable, PathEdit, human_size, is_offscreen, muted_label,
+                               reveal_in_explorer, show_message)
 from adapt.gui.worker import ANSWER_CANCEL, ANSWER_EXECUTE, ANSWER_SKIP
 
 log = logging.getLogger("adapt.gui.dialogs")
@@ -613,5 +616,184 @@ class ReprocessDialog(QDialog):
         super().accept()
 
 
+# ==========================================================================
+# multi-file samples
+# ==========================================================================
+
+FOLDER_MODE_BUNDLE = "bundle"
+FOLDER_MODE_SEPARATE = "separate"
+
+
+def ask_folder_mode(parent: Optional[QWidget], folders: list[tuple[str, int]]) -> tuple[str, bool]:
+    """Ask how folders that contain several files are analysed: ``(mode, remember)``.
+
+    ``folders`` holds ``(path, file count)``. ``mode`` is "bundle" (the files of a folder are ONE sample),
+    "separate" (every file is a sample of its own) or "" when the user cancelled. Offscreen (tests) nothing is
+    shown and the answer is ``("bundle", False)``.
+    """
+    if is_offscreen():
+        log.info("%d folder(s) with several files added - each analysed as one multi-file sample (offscreen "
+                 "default)", len(folders))
+        return FOLDER_MODE_BUNDLE, False
+    if len(folders) == 1:
+        path, count = folders[0]
+        text = f"The folder \u201c{Path(path).name or path}\u201d contains {count} files. How should it be analysed?"
+    else:
+        names = ", ".join(Path(p).name or p for p, _n in folders[:4]) + (", \u2026" if len(folders) > 4 else "")
+        text = f"{len(folders)} folders with several files were added ({names}). How should they be analysed?"
+    box = QMessageBox(QMessageBox.Icon.Question, "Add folder", text, QMessageBox.StandardButton.NoButton, parent)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    # plain text on purpose (newer Qt versions give the informative label the format of the main text)
+    box.setInformativeText(
+        "Together as one sample \u2013 the files stay side by side in the analysis environment and the entry "
+        "file is launched (chosen automatically: a shortcut or program first, then scripts, installers, "
+        "documents and DLLs \u2013 right-click the sample in the queue to choose another). Use this when the "
+        "files need each other, e.g. a program and the DLLs or configuration files it loads.\n\n"
+        "Each file separately \u2013 every file (including sub-folders) is analysed as a sample of its own.")
+    together = box.addButton("Together as one sample", QMessageBox.ButtonRole.AcceptRole)
+    separate = box.addButton("Each file separately", QMessageBox.ButtonRole.AcceptRole)
+    cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+    box.setDefaultButton(together)
+    box.setEscapeButton(cancel)
+    remember = QCheckBox("Remember my choice (Settings \u2192 General \u2192 Multi-file samples)")
+    box.setCheckBox(remember)
+    box.exec()
+    clicked = box.clickedButton()
+    mode = FOLDER_MODE_BUNDLE if clicked == together else FOLDER_MODE_SEPARATE if clicked == separate else ""
+    keep = bool(mode) and remember.isChecked()
+    box.deleteLater()
+    return mode, keep
+
+
+class EntryPointDialog(QDialog):
+    """Choose the file of a multi-file sample that is launched - or let ADAPT choose it automatically.
+
+    ``bundle`` is a :class:`~adapt.core.models.SampleBundle` collected WITHOUT an explicit entry (its ``entry``
+    is the automatic choice), ``ranked`` the result of :func:`adapt.core.bundle.rank_entries` and ``current``
+    the entry chosen so far ("" = automatic). :meth:`selected_entry` returns the answer.
+    """
+
+    def __init__(self, bundle: Any, ranked: Optional[list] = None, current: str = "",
+                 parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.bundle = bundle
+        name = str(getattr(bundle, "name", "") or "sample")
+        self.setWindowTitle(f"Entry point \u2013 {name}")
+        self.automatic_entry = str(getattr(bundle, "entry", "") or "")
+        files = list(getattr(bundle, "files", None) or [])
+        ranked = list(ranked or [])
+        order = {rel: i for i, (rel, _score, _why) in enumerate(ranked)}
+        scores = {rel: (score, why) for rel, score, why in ranked}
+        records = []
+        for member in files:
+            rel = str(getattr(member, "path", "") or "")
+            score, why = scores.get(rel, (None, []))
+            records.append({
+                "path": rel, "file_type": str(getattr(member, "file_type", "") or getattr(member, "category", "")),
+                "size": getattr(member, "size", None), "score": score, "launchable": rel in scores,
+                "why": ", ".join(why) if why else "not launched automatically (file type)",
+                "hidden": bool(getattr(member, "hidden", False)), "auto": rel == self.automatic_entry})
+        records.sort(key=lambda r: (0, order[r["path"]], "") if r["launchable"] else (1, 0, r["path"].lower()))
+        self.records = records
+
+        total = sum(int(getattr(m, "size", 0) or 0) for m in files)
+        root = str(getattr(bundle, "root", "") or "")
+        summary = f"{len(files)} file(s) \u00b7 {human_size(total)}" + (f" \u00b7 {root}" if root else "")
+        skipped = list(getattr(bundle, "skipped", None) or [])
+        if skipped:
+            summary += f" \u00b7 {len(skipped)} skipped"
+        intro = QLabel("The entry file is the file ADAPT launches; the other files are copied next to it so that "
+                       "it finds the DLLs, scripts and data files it needs.")
+        intro.setWordWrap(True)
+        auto_text = self.automatic_entry or "none"
+        self.auto_radio = QRadioButton(f"Choose automatically (currently: {auto_text})")
+        self.auto_radio.setToolTip(str(getattr(bundle, "entry_reason", "") or ""))
+        self.file_radio = QRadioButton("Launch the file selected below")
+        self.table = DataTable([
+            Column("File", "path", getter=lambda r: ("\u2605 " if r.get("auto") else "") + r.get("path", ""),
+                   max_width=360, tooltip="\u2605 = automatic choice"),
+            Column("Type", "file_type", max_width=260),
+            Column("Size", "size", "size", width=70),
+            Column("Score", "score", "score", width=50, tooltip="Higher = more likely what a victim opens"),
+            Column("Why", "why"),
+        ], key_func=lambda r: r.get("path"), show_filter=len(records) > 12,
+            row_color=lambda r: None if r.get("launchable") else "muted")
+        self.table.view.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.note_label = QLabel()
+        self.note_label.setObjectName("warningLabel")
+        self.note_label.setWordWrap(True)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.ok_button = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self.ok_button.setObjectName("primaryButton")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(intro)
+        layout.addWidget(muted_label(summary))
+        layout.addWidget(self.auto_radio)
+        layout.addWidget(self.file_radio)
+        layout.addWidget(self.table, 1)
+        layout.addWidget(self.note_label)
+        layout.addWidget(self.buttons)
+        self.resize(820, 460)
+
+        self._initialising = True
+        self.table.set_records(records)
+        wanted = self._find(current) if current else -1
+        self.table.select_row(wanted if wanted >= 0 else max(0, self._find(self.automatic_entry)))
+        (self.file_radio if wanted >= 0 else self.auto_radio).setChecked(True)
+        self._initialising = False
+        self.table.row_selected.connect(self._row_selected)
+        self.table.row_activated.connect(self._row_activated)
+        self.auto_radio.toggled.connect(self._update)
+        self.file_radio.toggled.connect(self._update)
+        self._update()
+
+    def _find(self, rel: str) -> int:
+        """Row of ``rel`` (relative path, else unique file name match); -1 when it is not part of the sample."""
+        want = str(rel or "").replace("\\", "/").strip("/").lower()
+        if not want:
+            return -1
+        for i, record in enumerate(self.records):
+            if record["path"].lower() == want:
+                return i
+        by_name = [i for i, r in enumerate(self.records) if r["path"].lower().rsplit("/", 1)[-1] == want]
+        return by_name[0] if len(by_name) == 1 else -1
+
+    def _row_selected(self, record: Any) -> None:
+        if record is not None and not self._initialising:
+            self.file_radio.setChecked(True)
+        self._update()
+
+    def _row_activated(self, record: Any) -> None:
+        if record is not None:
+            self.file_radio.setChecked(True)
+            self.accept()
+
+    def _update(self, *_args) -> None:
+        record = self.table.current_record()
+        note = ""
+        if self.file_radio.isChecked():
+            if record is None:
+                note = "Select the file to launch."
+            elif not record.get("launchable"):
+                note = ("ADAPT does not launch this file type by itself - choose an execution method that can open "
+                        "it (Dynamic analysis \u2192 Method), otherwise the dynamic analysis is skipped.")
+        elif not self.automatic_entry:
+            note = "None of the files can be launched by its file type."
+        self.note_label.setText(note)
+        self.note_label.setVisible(bool(note))
+        self.ok_button.setEnabled(self.auto_radio.isChecked() or record is not None)
+
+    def selected_entry(self) -> str:
+        """Relative path of the chosen entry file, "" for the automatic choice."""
+        if self.auto_radio.isChecked():
+            return ""
+        record = self.table.current_record()
+        return str(record.get("path") or "") if record else ""
+
+
 __all__ = ["PhysicalHostDialog", "ask_physical_host", "ToolsDialog", "PluginsDialog", "about_text", "show_about",
-           "find_plugin_guide", "GuideDialog", "ReprocessDialog", "environment_summary"]
+           "find_plugin_guide", "GuideDialog", "ReprocessDialog", "environment_summary", "ask_folder_mode",
+           "EntryPointDialog", "FOLDER_MODE_BUNDLE", "FOLDER_MODE_SEPARATE"]

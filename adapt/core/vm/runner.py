@@ -23,6 +23,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from adapt.core import bundle as bundles
 from adapt.core import paths
 from adapt.core.config import as_bool
 from adapt.core.environment import new_run_id
@@ -30,7 +31,7 @@ from adapt.core.vm.base import VMError, VMJob, VMProvider, VMRunResult, VMUnavai
 from adapt.core.vm.exchange import (ADAPT_SUBDIR, BOOTSTRAP_LOG, CANCEL_FILE, CONSOLE_LOG, DONE_FILE, DROP_IN_FOLDERS,
                                     JOB_FILE, MAX_DONE_BYTES, MAX_STATUS_BYTES, REPORT_FILE, RESULT_DIR, SAMPLE_DIR,
                                     STATE_CANCELLED, STATE_DONE, STATUS_FILE, TOOLS_SUBDIR, ExchangeError,
-                                    build_job, folder_size, read_json_limited, write_json_atomic)
+                                    build_job, bundle_folder, folder_size, read_json_limited, write_json_atomic)
 
 log = logging.getLogger("adapt.vm")
 
@@ -163,8 +164,12 @@ class VMRunner:
         job = VMJob(run_id=run_id, exchange_dir=exchange, in_dir=in_dir, out_dir=out_dir, adapt_dir=adapt_dir,
                     networking=self.networking, memory_mb=self.memory_mb, protected_client=self.protected_client)
         try:
+            bundle = ctx.report.bundle
             try:
-                shutil.copyfile(ctx.sample.path, in_dir / SAMPLE_DIR / ctx.sample.name)
+                if bundle is None:
+                    shutil.copyfile(ctx.sample.path, in_dir / SAMPLE_DIR / ctx.sample.name)
+                else:                    # every file of a multi-file sample, folder structure kept
+                    bundles.stage_bundle(bundle, in_dir / SAMPLE_DIR / bundle_folder(bundle))
             except OSError as exc:
                 raise VMError(f"could not copy the sample for the VM (blocked by antivirus?): {exc}") from exc
             adapt_in = in_dir / ADAPT_SUBDIR

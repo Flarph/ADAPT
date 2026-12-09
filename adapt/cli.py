@@ -4,8 +4,14 @@ Examples::
 
     adapt-cli analyze sample.exe
     adapt-cli analyze sample.exe --vm          (dynamic phase in a disposable Windows Sandbox)
-    adapt-cli analyze C:\\samples --recursive --timeout 120 --rules yara,sigma
+    adapt-cli analyze C:\\cases\\sideload --bundle          (the folder is ONE sample: its files stay together)
+    adapt-cli analyze C:\\cases\\sideload --entry Setup.exe  (... and Setup.exe is the file that is launched)
+    adapt-cli analyze host.exe version.dll --bundle         (loose files analysed together as one sample)
+    adapt-cli analyze lure.zip                              (ZIP archives are unpacked into one sample)
+    adapt-cli analyze C:\\samples --separate --timeout 120 --rules yara,sigma   (every file is its own sample)
+    adapt-cli analyze payload.dll --method regsvr32 --no-vm
     adapt-cli analyze dropper.ps1 --no-dynamic
+    adapt-cli methods                          (launch methods and how 'auto' picks one for each file type)
     adapt-cli rules reports\\20250101_120000_sample.exe_1a2b3c4d\\report.json
     adapt-cli plugins
     adapt-cli tools
@@ -14,6 +20,7 @@ Examples::
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import glob
 import json
 import logging
@@ -21,13 +28,16 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from adapt import APP_FULL_NAME, APP_NAME, __version__
+from adapt.core import executor
 
 RULE_TYPES = ("yara", "sigma", "snort")
-EXEC_METHODS = ("auto", "direct", "shell", "rundll32", "regsvr32", "powershell", "wscript", "cscript", "cmd",
-                "mshta", "msiexec", "python", "java")
+#: built-in launch methods (plugins can add more with executor.register_method - see 'adapt-cli methods')
+EXEC_METHODS = tuple(executor.METHODS)
+#: what happens to a folder given to "analyze" (setting bundle.folder_mode)
+FOLDER_MODES = ("ask", "bundle", "separate")
 
 
 # --------------------------------------------------------------------------
@@ -51,8 +61,20 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", metavar="<command>")
 
     p = sub.add_parser("analyze", aliases=["a"], help="analyse one or more files")
-    p.add_argument("paths", nargs="+", help="files, folders or wildcards")
-    p.add_argument("-r", "--recursive", action="store_true", help="recurse into folders")
+    p.add_argument("paths", nargs="+", help="files, folders, ZIP archives or wildcards")
+    p.add_argument("-r", "--recursive", action="store_true",
+                   help="analyse every file of the folders and their sub-folders as a separate sample "
+                        "(implies --separate unless --bundle or --entry is given)")
+    folder_group = p.add_mutually_exclusive_group()
+    folder_group.add_argument("--bundle", dest="folder_mode", action="store_const", const="bundle", default="",
+                              help="analyse each folder as ONE sample made of all its files, for malware that "
+                                   "needs the files next to it (side-loaded DLLs, payloads, configuration); "
+                                   "several files named on the command line are analysed together as well")
+    folder_group.add_argument("--separate", dest="folder_mode", action="store_const", const="separate",
+                              default="", help="analyse every file of a folder as a separate sample")
+    p.add_argument("--entry", default="",
+                   help="the file of a multi-file sample that is launched (path or file name; default: chosen "
+                        "automatically) - implies --bundle")
     p.add_argument("-o", "--out", help="output folder (default: <ADAPT>\\reports)")
     p.add_argument("-t", "--timeout", type=int, help="seconds the sample may run (default from config: 60)")
     p.add_argument("--no-static", action="store_true", help="skip static analysis")
@@ -60,8 +82,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--rules", default=None,
                    help="comma separated rule types to generate (yara,sigma,snort or 'none'); default: all")
     p.add_argument("--args", dest="arguments", default="", help="command line arguments passed to the sample")
-    p.add_argument("--method", choices=EXEC_METHODS, default="auto", help="how to execute the sample")
-    p.add_argument("--export", dest="dll_export", default="", help="DLL export to call (rundll32)")
+    p.add_argument("--method", default="auto", metavar="METHOD",
+                   help="how to launch the sample; 'auto' (default) chooses from the file type - EXE files run, "
+                        "DLLs are loaded through rundll32/regsvr32 depending on their exports, scripts run in their "
+                        "interpreter... (list: 'adapt-cli methods')")
+    p.add_argument("--export", dest="dll_export", default="",
+                   help="DLL export to call (rundll32 / dotnet method / INF section)")
     p.add_argument("--baseline", type=int, help="seconds of background noise to record before launching")
     p.add_argument("--settle", type=int, help="seconds to wait after termination so logs can flush")
     p.add_argument("--no-kill", action="store_true", help="do not terminate the sample's processes at the end")
@@ -96,6 +122,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="override a configuration value (YAML value), e.g. --set plugins.html_report.max_rows=500")
 
     p = sub.add_parser("plugins", help="list plugins and their status")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("methods", help="list the launch methods and how 'auto' launches each file type")
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("tools", help="show detected external tools (Ghidra, tshark, Sysmon, ...)")
@@ -154,10 +183,18 @@ def _rule_types(value: Optional[str]) -> list[str]:
     return types
 
 
+def _candidates(item: str, recursive: bool = False) -> list[str]:
+    """The paths a command line argument names: the argument itself when it exists or has no wildcard (so that
+    names such as "invoice[1].exe" or "APT[2024]" are used literally), otherwise its wildcard matches."""
+    if os.path.exists(item) or not any(c in item for c in "*?["):
+        return [item]
+    return glob.glob(item, recursive=recursive)
+
+
 def expand_paths(items: list[str], recursive: bool = False) -> list[str]:
     files: list[str] = []
     for item in items:
-        candidates = glob.glob(item, recursive=recursive) if any(c in item for c in "*?[") else [item]
+        candidates = _candidates(item, recursive)
         if not candidates:
             logging.getLogger("adapt.cli").warning("No match for %s", item)
         for cand in candidates:
@@ -177,6 +214,141 @@ def expand_paths(items: list[str], recursive: bool = False) -> list[str]:
             seen.add(key)
             unique.append(f)
     return unique
+
+
+def _first_files(folder: Path, limit: int = 2) -> list[str]:
+    """Up to ``limit`` files below ``folder`` (to tell empty and single-file folders apart cheaply)."""
+    found: list[str] = []
+    for root, dirs, names in os.walk(folder):
+        dirs.sort()
+        for name in sorted(names):
+            found.append(os.path.join(root, name))
+            if len(found) >= limit:
+                return found
+    return found
+
+
+def _entry_for(root, entry: str) -> str:
+    """``entry`` relative to ``root`` when it names an existing file inside it; otherwise unchanged (a relative
+    path or a file name, matched against the files of the bundle)."""
+    if not entry:
+        return ""
+    if os.path.isfile(entry):
+        try:
+            return Path(os.path.abspath(entry)).relative_to(os.path.abspath(str(root))).as_posix()
+        except ValueError:
+            pass
+    return entry
+
+
+def plan_samples(items: list[str], recursive: bool = False, folder_mode: str = "bundle", entry: str = "",
+                 group_files: bool = False, ask: Optional[Callable[[Path], str]] = None) -> list:
+    """What ``analyze`` analyses: file paths (one sample each) and :class:`~adapt.core.bundle.BundleSpec`
+    objects (several files analysed together as one sample), in command line order.
+
+    * a folder is ONE multi-file sample (``folder_mode`` "bundle") or one sample per file ("separate";
+      ``recursive`` includes the sub-folders). With "ask", ``ask(folder)`` returns "bundle" or "separate"
+      (no callback: "bundle"). Empty folders are skipped, single-file folders become that file;
+    * ``group_files`` analyses several loose files (and wildcard matches) together as one sample;
+    * ``entry`` is the file the multi-file samples launch (default: chosen automatically).
+    """
+    from adapt.core.bundle import BundleError, BundleSpec
+
+    log = logging.getLogger("adapt.cli")
+    plan: list = []
+    loose: list[str] = []
+    loose_at = -1
+    seen: set[str] = set()
+
+    def first_time(path) -> bool:
+        key = os.path.normcase(os.path.abspath(str(path)))
+        if key in seen:
+            return False
+        seen.add(key)
+        return True
+
+    def add_file(path: str) -> None:
+        nonlocal loose_at
+        if not first_time(path):
+            return
+        if group_files:
+            if loose_at < 0:
+                loose_at = len(plan)
+                plan.append(None)                       # placeholder: the group goes where its first file was
+            loose.append(path)
+        else:
+            plan.append(path)
+
+    for item in items:
+        candidates = _candidates(item, recursive)
+        if not candidates:
+            log.warning("No match for %s", item)
+        for cand in candidates:
+            path = Path(cand)
+            if path.is_file():
+                add_file(str(path))
+                continue
+            if not path.is_dir():
+                log.warning("Not found: %s", cand)
+                continue
+            if not first_time(path):                    # the same folder typed twice: plan it (and ask) once
+                continue
+            preview = _first_files(path)
+            if not preview:
+                log.warning("Folder is empty: %s", cand)
+                continue
+            if len(preview) == 1:                       # nothing to keep together
+                add_file(preview[0])
+                continue
+            mode = folder_mode if folder_mode in FOLDER_MODES else "bundle"
+            if mode == "ask":
+                mode = ask(path) if ask is not None else "bundle"
+            if mode == "separate":
+                iterator = path.rglob("*") if recursive else path.iterdir()
+                members = [p for p in sorted(iterator) if p.is_file()]
+                if not members:                         # all its files are in sub-folders
+                    log.warning("%s has no files of its own - add -r to analyse the files of its sub-folders", cand)
+                for p in members:
+                    add_file(str(p))
+                continue
+            plan.append(BundleSpec(root=os.path.abspath(str(path)), entry=_entry_for(path, entry), source="folder"))
+
+    if loose_at >= 0:
+        if len(loose) == 1:
+            plan[loose_at] = loose[0]
+        else:
+            try:
+                spec = BundleSpec.from_files(loose)
+                plan[loose_at] = dataclasses.replace(spec, entry=_entry_for(spec.root, entry))
+            except BundleError as exc:
+                log.error("The files cannot be analysed together (%s) - each is analysed on its own", exc)
+                plan[loose_at:loose_at + 1] = loose
+    return [p for p in plan if p is not None]
+
+
+def _folder_mode(args, config) -> str:
+    """bundle | separate | ask: the command line flags first, then the setting bundle.folder_mode."""
+    if args.folder_mode:
+        return args.folder_mode
+    if args.entry:
+        return "bundle"
+    if args.recursive:                                  # -r always meant "every file of the folder tree"
+        return "separate"
+    mode = str(config.get("bundle.folder_mode", "ask") or "ask").strip().lower()
+    return mode if mode in FOLDER_MODES else "ask"
+
+
+def _ask_folder_mode(folder: Path) -> str:
+    """Console question for one folder: "bundle" (default) or "separate"."""
+    _print(f"\n{folder} contains several files. Analyse them:")
+    _print("  [1] together as ONE sample (default - files that need each other stay together, e.g. an EXE and "
+           "the DLL it loads)")
+    _print("  [2] each file as a separate sample")
+    try:
+        reply = input("Choice [1/2]: ").strip().lower()
+    except EOFError:
+        reply = ""
+    return "separate" if reply in ("2", "s", "separate") else "bundle"
 
 
 def _load_config(args):
@@ -215,7 +387,10 @@ class _ProgressPrinter:
         from adapt.core.events import EV_PROGRESS, EV_SAMPLE_FINISHED, EV_SAMPLE_STARTED
 
         if event == EV_SAMPLE_STARTED and not self.quiet:
-            _print(f"\n[{payload['sample_index'] + 1}/{payload['sample_count']}] {payload['name']}")
+            _print(f"\n[{payload['sample_index'] + 1}/{payload['sample_count']}] "
+                   f"{payload.get('bundle') or payload['name']}")
+            if payload.get("bundle"):
+                _print(f"    multi-file sample: {payload.get('file_count', 0)} files, entry: {payload.get('entry', '')}")
             _print(f"    output: {payload['output_dir']}")
         elif event == EV_PROGRESS and not self.quiet:
             stage = payload.get("stage", "")
@@ -273,6 +448,7 @@ def _vm_result_line(report) -> str:
 
 
 def cmd_analyze(args, config) -> int:
+    from adapt.core.bundle import BundleSpec
     from adapt.core.context import AnalysisOptions
     from adapt.core.events import EventBus
     from adapt.core.pipeline import AnalysisPipeline
@@ -282,17 +458,34 @@ def cmd_analyze(args, config) -> int:
         config.set_plugin_enabled(name, True)
     for name in filter(None, (n.strip() for n in args.disable.split(","))):
         config.set_plugin_enabled(name, False)
-
-    files = expand_paths(args.paths, args.recursive)
-    if not files:
-        _print("No files to analyse.")
-        return 1
+    if args.entry and args.folder_mode == "separate":
+        _print("--entry chooses the file a multi-file sample launches; it cannot be combined with --separate.")
+        return 2
 
     bus = EventBus()
     _setup_logging(args, config)
     bus.subscribe(_ProgressPrinter(args.quiet))
-    pipeline = AnalysisPipeline(config, bus=bus)
+    pipeline = AnalysisPipeline(config, bus=bus)  # discovers the plugins (they may add launch methods)
     env = pipeline.environment
+    method = (args.method or "auto").strip().lower()
+    if method not in executor.METHODS:
+        _print(f"Unknown launch method '{args.method}'. Available: {', '.join(executor.METHODS)} "
+               f"(details: adapt-cli methods)")
+        return 2
+
+    folder_mode = _folder_mode(args, config)
+    interactive = sys.stdin is not None and sys.stdin.isatty() and not args.quiet and not args.json
+    asked: list[Path] = []
+
+    def ask(folder: Path) -> str:
+        asked.append(folder)
+        return _ask_folder_mode(folder) if interactive else "bundle"
+
+    samples = plan_samples(args.paths, args.recursive, folder_mode, args.entry,
+                           group_files=bool(args.folder_mode == "bundle" or args.entry), ask=ask)
+    if not samples:
+        _print("No files to analyse.")
+        return 1
     only = [n.strip() for n in args.only.split(",") if n.strip()]
     if only:
         known = pipeline.plugins.names()
@@ -312,8 +505,9 @@ def cmd_analyze(args, config) -> int:
         exit_grace_seconds=int(config.get("dynamic.exit_grace_seconds", 5)),
         kill_after=not args.no_kill and bool(config.get("dynamic.kill_after", True)),
         arguments=args.arguments,
-        execution_method=args.method,
+        execution_method=method,
         dll_export=args.dll_export,
+        entry=args.entry,
         allow_physical_host=args.allow_host,
         vm_mode=args.vm_mode or "",
         rule_types=_rule_types(args.rules) if args.rules is not None else list(
@@ -328,11 +522,15 @@ def cmd_analyze(args, config) -> int:
         decision = vm.decide(config, options, env)
 
     if not args.quiet:
+        bundled = sum(1 for s in samples if isinstance(s, BundleSpec))
         _print(f"{APP_FULL_NAME} {__version__}")
         _print(f"Host: {env.isolation_summary} | admin: {'yes' if env.is_admin else 'no'} | "
                f"Sysmon: {'running' if env.sysmon_running else 'not running'}")
-        _print(f"Samples: {len(files)} | static: {options.static} | dynamic: {options.dynamic} | "
+        _print(f"Samples: {len(samples)}" + (f" ({bundled} multi-file)" if bundled else "") +
+               f" | static: {options.static} | dynamic: {options.dynamic} | "
                f"timeout: {options.timeout}s | rules: {', '.join(options.rule_types) or 'none'}")
+        if asked and not interactive:
+            _print("Folders are analysed as ONE multi-file sample each (--separate analyses every file on its own)")
         if decision is not None:
             for line in _vm_decision_lines(decision, config, env):
                 _print(line)
@@ -362,7 +560,7 @@ def cmd_analyze(args, config) -> int:
         pipeline.confirm_physical_host = confirm
 
     try:
-        results = pipeline.analyze_batch(files, options)
+        results = pipeline.analyze_batch(samples, options)
     except KeyboardInterrupt:
         pipeline.cancel.cancel()
         _print("Cancelled.")
@@ -374,14 +572,31 @@ def cmd_analyze(args, config) -> int:
             "score": c.report.score, "findings": [f.name for f in c.report.findings],
             "rules": len(c.report.rules), "output_dir": str(c.output_dir),
             "html_report": c.shared.get("html_report", ""), "errors": len(c.report.errors),
+            **_bundle_summary(c.report),
         } for c in results]
         _print(json.dumps(summary, indent=2))
     elif len(results) > 1:
         _print("\nSummary")
         for c in results:
-            _print(f"  {c.report.verdict.upper():10} {c.report.score:3}  {c.report.sample.name}")
+            _print(f"  {c.report.verdict.upper():10} {c.report.score:3}  {_sample_label(c.report)}")
         _print(f"Output: {results[0].output_dir.parent}")
     return 0 if results else 1
+
+
+def _bundle_summary(report) -> dict:
+    """Multi-file sample fields of the --json summary (empty for single files)."""
+    bundle = getattr(report, "bundle", None)
+    if bundle is None:
+        return {}
+    return {"bundle": bundle.name, "bundle_sha256": bundle.sha256, "file_count": bundle.file_count,
+            "entry": bundle.entry}
+
+
+def _sample_label(report) -> str:
+    bundle = getattr(report, "bundle", None)
+    if bundle is None:
+        return report.sample.name
+    return f"{bundle.name} ({bundle.file_count} files, entry {bundle.entry})"
 
 
 def _vm_decision_lines(decision, config, env) -> list[str]:
@@ -483,6 +698,28 @@ def cmd_plugins(args, config) -> int:
     return 0
 
 
+def cmd_methods(args, config) -> int:
+    from adapt.core.registry import PluginManager
+
+    _setup_logging(args, config)
+    PluginManager(config).discover()                    # plugins may register launch methods
+    table = executor.auto_method_table()
+    if getattr(args, "json", False):
+        _print(json.dumps({"methods": dict(executor.METHODS),
+                           "auto": [{"category": c, "file_type": label, "auto": how} for c, label, how in table]},
+                          indent=2))
+        return 0
+    _print("Launch methods (analyze --method METHOD; the default 'auto' chooses from the file type)")
+    for name, description in executor.METHODS.items():
+        _print(f"  {name:17} {description}")
+    _print("\nHow 'auto' launches each file type")
+    labels = [f"{label} ({category})" for category, label, _how in table]
+    width = min(max((len(text) for text in labels), default=0), 60)
+    for text, (_category, _label, how) in zip(labels, table):
+        _print(f"  {text:{width}}  {how}")
+    return 0
+
+
 def cmd_tools(args, config) -> int:
     from adapt.core.tools import ToolLocator
 
@@ -572,6 +809,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             return cmd_reprocess(args, config, rules=False, reports=True)
         if args.command == "plugins":
             return cmd_plugins(args, config)
+        if args.command == "methods":
+            return cmd_methods(args, config)
         if args.command == "tools":
             return cmd_tools(args, config)
         if args.command == "env":

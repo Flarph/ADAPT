@@ -1,12 +1,17 @@
 # ADAPT – Automated Dynamic Analysis & Profiling Toolkit
 
 ADAPT is a Windows desktop application (GUI and command line) for automated
-malware analysis. You select one or more files. ADAPT analyses each one
+malware analysis. You select one or more files, or a folder or ZIP archive
+whose files belong together (a [multi-file sample](#multi-file-samples), such
+as a program and the DLL it side-loads). ADAPT analyses each sample
 statically (hashes, PE structure, strings, YARA, optionally Ghidra, capa and
-FLOSS), runs it under a set of monitors, correlates what happened, and then
-**generates detection content automatically: YARA, Sigma and Snort (2.9 and 3)
-rules**. Every part of it is a plugin, so new features can be dropped in
-without rebuilding the executable.
+FLOSS), launches it the way its file type needs (programs run, DLLs are
+loaded, scripts run in their interpreter: see
+[How samples are launched](#how-samples-are-launched)), records what happens
+with a set of monitors, correlates the results, and then **generates detection
+content automatically: YARA, Sigma and Snort (2.9 and 3) rules**. Every part
+of it is a plugin, so new features can be dropped in without rebuilding the
+executable.
 
 > [!CAUTION]
 > Dynamic analysis **executes the sample**. On a physical computer ADAPT runs
@@ -24,6 +29,7 @@ without rebuilding the executable.
 |---|---|
 | **Hashes** | MD5, SHA-1, SHA-256, SHA-512, CRC32, ssdeep, imphash; hashes of dropped files and memory dumps |
 | **File / PE** | file type and magic, entropy, sections, imports and suspicious API groups, exports, resources, version info, signature, Rich header, TLS callbacks, packer and anomaly hints, overlay |
+| **Multi-file samples** | every file of the folder or archive with its type and hashes, which file was launched and why, a static pass over the other files (IOCs, commands, findings), YARA rules for each file, DLL side-loading detection |
 | **Strings** | ASCII/UTF-16 strings, URLs, IPs, domains, e-mails, registry paths, file paths, commands, base64 blobs, crypto wallets |
 | **Scripts / commands** | every process command line in the sample tree, decoded `-EncodedCommand` payloads, PowerShell script blocks (event 4104), WMI and scheduled-task commands, de-obfuscated script layers |
 | **Processes** | full process tree with command lines, parents, users, integrity and exit codes; the sample starts suspended inside a job object, so even child processes that live only a few milliseconds (`whoami`, `curl`, ...) are recorded |
@@ -32,7 +38,7 @@ without rebuilding the executable.
 | **Network** | DNS, HTTP (method, host, URI, user agent), TLS (SNI, JA3/JA3S), TCP/UDP connections, full PCAP |
 | **System state** | new services and drivers, scheduled tasks, WMI subscriptions, startup items, named pipes, users, listening ports, shares, BITS jobs, hosts file, Defender exclusions |
 | **Runtime** | mutexes and handles, API calls (Frida), memory regions and strings, screenshots, Windows event logs |
-| **Findings** | 90+ behaviour signatures (79 YAML + 12 code-based) mapped to MITRE ATT&CK, a 0–100 score and a verdict |
+| **Findings** | 90+ behaviour signatures (79 YAML + 13 code-based) mapped to MITRE ATT&CK, a 0–100 score and a verdict |
 | **IOCs** | de-duplicated IOC list (CSV, JSON, STIX 2.1) with whitelisting of benign infrastructure |
 | **Rules** | YARA (sample strings, verified Ghidra code patterns and imphash; process-memory strings; dropped-file hashes), Sigma (process creation, process hashes, registry, file, DNS, network, PowerShell script blocks, named pipes), Snort 2.9 and Snort 3 (DNS, HTTP host/URI/user agent, TLS SNI, IP, payload content). Every rule is validated before it is written (yara-python, pySigma, Snort syntax check) |
 
@@ -53,6 +59,11 @@ When you analyse several files at once, ADAPT also writes a batch folder with
 combined rule files (`combined.yar`, `combined.yml`, `combined_snort2.rules`,
 `combined_snort3.rules`).
 
+A [multi-file sample](#multi-file-samples) gets one output folder named after
+its folder or archive. `<sha8>` comes from the archive's SHA-256, or from a
+combined hash of all its files, and `artifacts\bundle_members.json` lists the
+files.
+
 ---
 
 ## Quick start (pre-built executable)
@@ -64,10 +75,12 @@ combined rule files (`combined.yar`, `combined.yml`, `combined_snort2.rules`,
 2. Optional tools are picked up automatically when installed (see
    [Optional tools](#optional-tools)).
 3. Start **`ADAPT.exe`**. Add files with **Add files…** / **Add folder…** or
-   drag & drop, choose the options, and press **Start analysis** (F5).
-4. Results open in the built-in report view (tabs: Overview, Findings,
-   Processes, Commands, Registry, Files, Network, IOCs, Rules, Static, Dynamic,
-   Timeline, Artifacts, Plugins, Errors / Warnings).
+   drag & drop, choose the options, and press **Start analysis** (F5). When a
+   folder holds several files, ADAPT asks whether they belong together (one
+   [multi-file sample](#multi-file-samples)) or are separate samples.
+4. Results open in the built-in report view (tabs: Overview, Sample files,
+   Findings, Processes, Commands, Registry, Files, Network, IOCs, Rules,
+   Static, Dynamic, Timeline, Artifacts, Plugins, Errors / Warnings).
    Right-click a queue entry for *Open HTML report* / *Open output folder*.
    *File → Open report.json…* shows an earlier analysis and
    *Tools → Regenerate rules/reports from report.json…* rebuilds its rules.
@@ -77,7 +90,12 @@ Command line (`adapt-cli.exe`):
 ```powershell
 adapt-cli.exe analyze C:\samples\evil.exe                 # full static + dynamic analysis
 adapt-cli.exe analyze C:\samples\*.exe -t 120 -o D:\out   # several files, 2 minute run each
-adapt-cli.exe analyze sample.dll --export DllRegisterServer
+adapt-cli.exe analyze C:\samples\case1 --bundle           # a folder whose files belong together = ONE sample
+adapt-cli.exe analyze a.exe b.dll c.dat --entry a.exe     # these files as one sample, a.exe is launched
+adapt-cli.exe analyze sample.zip                          # ZIP: unpacked and analysed as one sample
+adapt-cli.exe analyze C:\samples\batch --separate         # every file of the folder on its own
+adapt-cli.exe analyze sample.dll --export Start           # call this DLL export (rundll32)
+adapt-cli.exe analyze sample.dll --method regsvr32        # choose the launch method yourself
 adapt-cli.exe analyze doc.ps1 --no-dynamic                # static only (never executes)
 adapt-cli.exe analyze sample.exe --vm                     # run it only in a disposable Windows Sandbox
 adapt-cli.exe analyze sample.exe --no-vm                  # run it on this machine (your own analysis VM)
@@ -85,15 +103,17 @@ adapt-cli.exe analyze sample.exe --rules yara,sigma       # only some rule types
 adapt-cli.exe rules  reports\20261207_120000_evil.exe_1a2b3c4d   # regenerate rules
 adapt-cli.exe rules  reports\...\report.json --set rules.sigma.level=critical
 adapt-cli.exe report reports\...\report.json --signatures       # re-run signatures + reports
+adapt-cli.exe methods                                     # launch methods, and how 'auto' picks one per file type
 adapt-cli.exe plugins                                     # list plugins (and load errors)
 adapt-cli.exe tools                                       # detected external tools
 adapt-cli.exe env                                         # admin / VM / Sysmon / Windows Sandbox status
 adapt-cli.exe config --set dynamic.timeout=90             # change configuration
 ```
 
-Run `adapt-cli.exe analyze -h` for every option (`--args`, `--method`,
-`--baseline`, `--settle`, `--no-kill`, `--enable/--disable/--only`,
-`--set KEY=VALUE`, `--json`, `--vm/--no-vm`, `--allow-host`).
+Run `adapt-cli.exe analyze -h` for every option (`--bundle/--separate`,
+`--entry`, `-r`, `--args`, `--method`, `--export`, `--baseline`, `--settle`,
+`--no-kill`, `--enable/--disable/--only`, `--set KEY=VALUE`, `--json`,
+`--vm/--no-vm`, `--allow-host`).
 
 ### Administrator rights
 
@@ -109,6 +129,124 @@ ADAPT works without elevation. Running it **as administrator** enables:
 
 Plugins that need elevation show as *unavailable* when ADAPT is not elevated.
 The GUI offers *Help → Relaunch as administrator* (UAC prompt).
+
+---
+
+## Multi-file samples
+
+Some malware only works together with the files next to it: a signed program
+that side-loads a malicious DLL from its own folder, a script that starts a
+payload stored beside it, or an installer that reads its data files. Analysing
+each file on its own misses what they do together. ADAPT can analyse such a
+set of files as **one sample**: all files are copied into the analysis
+environment with their folder structure, and one of them, the **entry file**,
+is launched.
+
+| Input | GUI | CLI |
+|---|---|---|
+| a folder | **Add folder…** or drag & drop: ADAPT asks *Together as one sample* or *Each file separately* | `analyze <folder>` asks in an interactive console; `--bundle` or `--separate` decide without asking |
+| files you choose | select them in the queue, right-click → *Analyse the N selected files together as one sample* | `analyze a.exe b.dll c.dat --bundle` (or `--entry a.exe`) |
+| a ZIP archive | add it like any file | `analyze sample.zip` |
+
+* **Folders**: `bundle.folder_mode` (*Settings → General → Multi-file
+  samples*) is `ask` (default), `bundle` or `separate`, and the GUI prompt has
+  a *Remember my choice* box. A folder that holds a single file is analysed as
+  that file. Without an interactive console (`-q`, `--json`, scripts) the CLI
+  analyses a folder as one sample. `-r` analyses every file of a folder tree
+  separately unless `--bundle` or `--entry` is given. In the queue,
+  right-click a multi-file sample → *Analyse the files separately* to split it
+  again.
+* **ZIP archives** are unpacked into the staging folder (never next to the
+  archive) and analysed as one sample (`bundle.expand_archives`). Paths that
+  try to leave the folder are rejected, and the number of files, the total
+  size and the folder depth are limited. Encrypted archives (ZipCrypto) are
+  tried with the passwords in `bundle.archive_passwords` (`infected`,
+  `malware`, `virus`). AES-encrypted ZIP, 7z and RAR archives have to be
+  extracted by hand (for example with 7-Zip); then analyse the folder. An
+  archive that cannot be unpacked is analysed as a single file and is not
+  executed.
+* **Entry file**: ADAPT scores every file that can be launched and picks the
+  highest. Programs and shortcuts score highest, then scripts, installers,
+  documents and DLLs. Files in the top folder, names such as `setup`,
+  `install`, `launch` or `invoice`, and files that mention other files of the
+  sample by name score higher. Hidden files, uninstallers, redistributables
+  and files that other files mention score lower, and a file named in
+  `autorun.inf` always wins. The report says why the file was chosen (for
+  example `pe_exe 100, top level +20, name hint +15, refers to 1 other file(s)
+  +20 = 155`) and warns when the choice was close. To launch a different file,
+  right-click the queue entry → *Choose entry point…* (every file with its
+  score), or pass `--entry <file>`.
+* **Staging**: the folder structure and the *hidden* attribute are kept, so
+  the entry finds its files where it expects them. In the disposable VM the
+  guest agent checks the SHA-256 of every file before it starts the entry.
+* **The other files** get a static pass too: up to
+  `bundle.max_static_members` files, with the plugins in
+  `bundle.member_static_plugins`, and the signatures when
+  `bundle.member_signatures` is on. Their IOCs, commands and findings are
+  merged into the report, with the file named in the evidence
+  (`[version.dll] …`). YARA rules are generated for each file, and the
+  **Possible DLL side-loading** signature flags a DLL next to a program that
+  is named like a Windows library, or that is unsigned although a signed
+  program imports it.
+* **Report**: the *Sample files* tab (GUI) and section (`report.html`) list
+  every file with its type, size and hashes, and mark the entry file with the
+  reason it was chosen. `report.json` has the file list under `bundle` and
+  the results of the other files under `static.bundle`, and `summary.json`
+  has a `bundle` block. `adapt-cli.exe rules` and `report` keep the per-file
+  YARA rules of the original run.
+
+| `bundle:` key | Default | Meaning |
+|---|---|---|
+| `folder_mode` | `ask` | how a folder is analysed: `ask`, `bundle` (one sample) or `separate` |
+| `expand_archives` | `true` | analyse a ZIP archive as one multi-file sample |
+| `archive_passwords` | `[infected, malware, virus]` | passwords tried for encrypted ZIP archives |
+| `max_files` | `500` | most files in one multi-file sample |
+| `max_total_mb` | `1024` | largest total size |
+| `max_depth` | `12` | deepest folder level |
+| `max_static_members` | `25` | most files besides the entry that get a static pass |
+| `member_static_plugins` | `[hashes, fileinfo, pe, strings, script, yara_scan]` | static plugins run on those files |
+| `member_signatures` | `true` | run the signatures on each of those files |
+
+---
+
+## How samples are launched
+
+With the default execution method **`auto`**, ADAPT decides from the file type
+how the sample (for a multi-file sample: its entry file) is started:
+
+| File type | Started with |
+|---|---|
+| program (EXE, SCR) | run directly; screensavers get `/S`, console programs their own console window |
+| DLL | chosen from its exports: `rundll32` with a named export (`--export` picks one), `regsvr32` (`DllRegisterServer`), `regsvr32 /n /i` (`DllInstall`), `control` (`.cpl`, `CPlApplet`), or a PowerShell harness that loads a .NET assembly and calls its entry method. 32-bit DLLs are loaded with the `SysWOW64` tools |
+| PowerShell (PS1; PSM1/PSD1 modules) | `powershell -File` (modules: `Import-Module`) |
+| VBScript, JScript, WSF | `wscript` |
+| batch file | `cmd /c` |
+| HTML application (HTA) | `mshta` |
+| scriptlet (SCT) | `regsvr32 /s /n /u /i:<file> scrobj.dll` |
+| Windows Installer (MSI; MSP patches) | `msiexec /i /qn` (patches: `msiexec /p /qn`) |
+| registry file (REG) | `reg import` |
+| setup information (INF) | `InstallHinfSection`, or `LaunchINFSection` for advanced INF files; `--export` picks the section |
+| compiled help (CHM) | `hh.exe` |
+| Python script, Java archive (JAR) | `python` / `java -jar`, if installed in the analysis environment |
+| shortcut (LNK, URL), HTML | opened through the Windows shell |
+| Office, RTF, PDF and OneNote documents | opened through the Windows shell, if the analysis environment has a program for them |
+| disk image (ISO, IMG, VHD, VHDX) | mounted; ADAPT then picks the entry file inside the image as for a multi-file sample and starts it by its own type |
+| ZIP archive | not executed: unpacked and analysed as a [multi-file sample](#multi-file-samples) |
+| driver, ELF, Mach-O, text, unknown | not executed, unless you choose a method yourself |
+
+`adapt-cli.exe methods` lists every launch method and this table (`--json`
+for scripts). To override the choice, pick a method in the GUI (*Dynamic
+analysis → Method*) or pass `--method`, for example `cscript` instead of
+`wscript`, `cmstp` for an INF file, or `shell` to open any file with its
+registered program. `--args` passes command-line arguments (split like a
+Windows command line: double quotes keep an argument with spaces together), and `--export`
+picks the DLL export, the .NET method or the INF section. The report's
+*Overview* has an **Execution** section with the method, why it was chosen,
+the entry file and the exact command line (`report.json → dynamic.execution`,
+`summary.json → execution`). If a file type cannot be started, the dynamic
+phase is skipped and the report says why. Plugins can add launch methods for
+other file types (see
+[docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md#9-launch-methods)).
 
 ---
 
@@ -172,9 +310,10 @@ the VM* (it asks you to confirm) or run
 ### What happens during a run
 
 1. ADAPT creates an exchange folder `%TEMP%\ADAPT_VM\<id>\`. Its `in\` part
-   holds the sample, the job description, `adapt-cli.exe` with your drop-in
-   folders (`plugins\`, `signatures\`, `yara_rules\`, `tools.d\`) and, when
-   Sysmon is installed on this computer, `Sysmon64.exe` with ADAPT's Sysmon
+   holds the sample (all files of a multi-file sample, with their folders),
+   the job description, `adapt-cli.exe` with your drop-in folders
+   (`plugins\`, `signatures\`, `yara_rules\`, `tools.d\`) and, when Sysmon is
+   installed on this computer, `Sysmon64.exe` with ADAPT's Sysmon
    configuration. Host paths, your user name and host-only settings are not
    passed on: plugin options that point to folders the VM doesn't have fall
    back to their defaults inside the VM.
@@ -183,8 +322,9 @@ the VM* (it asks you to confirm) or run
    Clipboard, printer, audio, video and GPU sharing are off, and the sandbox
    window runs as a protected client (`vm.protected_client`).
 3. After the automatic sign-in, the guest agent installs Sysmon
-   (`vm.install_sysmon`), runs the dynamic monitors on the sample and writes
-   progress and results to `out\`. The GUI and CLI show its progress.
+   (`vm.install_sysmon`), checks the SHA-256 of every sample file, runs the
+   dynamic monitors on the sample and writes progress and results to `out\`.
+   The GUI and CLI show its progress.
 4. The agent shuts the sandbox down, and Windows discards it. If it does not
    finish in time (`dynamic.timeout` + baseline + settle +
    `vm.extra_seconds`), or the output grows beyond `vm.max_output_mb`, ADAPT
@@ -267,6 +407,8 @@ When you run ADAPT from source, the VM still needs the packaged build: run
 | behaviour signatures | `signatures\*.yaml` | [signatures/README.md](signatures/README.md) |
 | YARA rules to scan samples, dropped files and memory | `yara_rules\*.yar` | [yara_rules/README.md](yara_rules/README.md) |
 | a wrapper for an external command-line tool | `tools.d\*.json` | [tools.d/README.md](tools.d/README.md) |
+| a launch method for another file type | `plugins\*.py` that calls `executor.register_method()` | [docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md#9-launch-methods) |
+| a static plugin that also checks the other files of a multi-file sample | its name in `bundle.member_static_plugins` (`config.yaml`) | [docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md#10-multi-file-samples) |
 | support for another disposable VM (Hyper-V, VirtualBox, ...) | `plugins\*.py` that registers a `VMProvider`, then set `vm.provider` | [docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md#8-disposable-vm-providers) |
 | configuration changes | `config.yaml` (or the Settings dialog) | `config.example.yaml` |
 
@@ -313,7 +455,8 @@ adapt-cli.exe analyze %TEMP%\adapt_test_samples\ADAPTTestSample.exe
 ## Project layout
 
 ```
-adapt\core\        engine: pipeline, plugin system, models, executor, process tracker, config
+adapt\core\        engine: pipeline, plugin system, models, launch methods (executor),
+                   multi-file samples (bundle), disk images, process tracker, config
 adapt\core\vm\     disposable VM: providers (Windows Sandbox), guest agent, safe result import
 adapt\plugins\     built-in plugins (static, dynamic, post, signatures, rules, reports)
 adapt\gui\         PySide6 user interface
@@ -374,7 +517,9 @@ adapt.spec, build.ps1, requirements.txt
   auto-detection for those and records a warning in the report.
 * **A plugin is missing or broken**: `adapt-cli.exe plugins` lists load errors.
   Per-sample errors are in `report.json → errors` and in
-  `artifacts\logs\adapt.log`.
+  `artifacts\logs\adapt.log`. If the dynamic phase itself fails, the error is
+  listed as `dynamic` and the static results, rules and reports are still
+  written.
 * **"hung in its exit path ... killed" in the API trace errors**: Frida's agent
   occasionally keeps a traced process from finishing its exit. ADAPT kills
   such a process after `plugins.api_trace.exit_hang_seconds` (3 s). Nothing is
@@ -432,6 +577,19 @@ adapt.spec, build.ps1, requirements.txt
   console window. A script that waits for input (`pause`, `set /p`,
   `Read-Host`) waits until someone answers in that window or the analysis
   timeout ends the run.
+* Multi-file samples: only the entry file is launched. The other files run
+  only if the entry starts or loads them. The entry is chosen by a heuristic,
+  so check it (queue → *Choose entry point…*, or the report). Only ZIP
+  archives are unpacked automatically, and not AES-encrypted ones. The
+  per-file YARA rules are kept, not regenerated, when you rebuild rules from
+  `report.json`.
+* Launching by file type: documents open only when the analysis environment
+  has a program for them (Windows Sandbox has no Microsoft Office). Kernel
+  drivers are not loaded; analyse the program that installs them. Python
+  scripts and Java archives need Python or Java in the analysis environment.
+  Mounting a disk image can need administrator rights in your own VM (the
+  Windows Sandbox user is an administrator), and images inside a mounted
+  image are not mounted.
 * Without the disposable VM, batch analysis runs the samples one after
   another on the same system and does not undo what an earlier sample
   changed. For independent results, revert the VM to a clean snapshot before

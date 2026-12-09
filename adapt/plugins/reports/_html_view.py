@@ -6,17 +6,22 @@ used, so the HTML report can always be regenerated from ``report.json``.
 
 from __future__ import annotations
 
+import logging
 import os
+from collections import Counter
 from pathlib import Path
 from typing import Any, Optional
 
+from adapt.core.bundle import SOURCE_TITLES
 from adapt.core.models import severity_name
 from adapt.core.vm.display import analysis_host_text
 from adapt.core.vm.display import vm_rows as _vm_rows
 from adapt.plugins.reports._common import (LinkResolver, defang, duration_text, human_size, ioc_rows, mitre_url,
-                                           parse_iso)
+                                           parse_iso, to_plain)
 
 VERDICTS = ("clean", "suspicious", "malicious", "unknown")
+
+log = logging.getLogger("adapt.plugin.html_report")
 
 #: static keys with a dedicated renderer (kind) in display order; everything else -> generic JSON
 KNOWN_STATIC = {
@@ -30,11 +35,13 @@ KNOWN_STATIC = {
     "capa": ("capa", "tool"),
     "floss": ("FLOSS", "tool"),
     "external_tools": ("External tools", "tools"),
+    "bundle": ("Other files of the multi-file sample", "bundle"),
 }
 
 KNOWN_DYNAMIC = {
     "vm": ("Disposable VM", "kv"),
     "execution": ("Execution", "kv"),
+    "disk_image": ("Disk image", "kv"),
     "process_tracker": ("Process tracker", "process_tracker"),
     "network": ("Network capture", "kv"),
     "registry": ("Registry monitor", "kv"),
@@ -83,6 +90,15 @@ def _yes_no(value: Any) -> str:
     if value is None or value == "":
         return ""
     return "yes" if value else "no"
+
+
+def _rows(rows: list[tuple[str, Any]]) -> list[tuple[str, str]]:
+    """Key/value rows as text, without the empty ones."""
+    return [(k, str(v)) for k, v in rows if v not in ("", None)]
+
+
+def _size_text(size: Any) -> str:
+    return f"{human_size(size)} ({size} bytes)" if size not in (None, "") else ""
 
 
 class ReportView:
@@ -164,19 +180,25 @@ class ReportView:
         ex = _d(_d(self.report.dynamic).get("execution"))
         if not ex:
             return {"ran": False, "skipped": "", "rows": []}
-        if ex.get("skipped"):
-            return {"ran": False, "skipped": str(ex.get("reason", "")), "rows": []}
+        if ex.get("skipped"):    # the launch plan is kept when the file type cannot be started
+            rows = [("Method", ex.get("method", "")), ("Why this method", ex.get("method_reason", "")),
+                    ("Entry file", ex.get("entry", "")), ("Disk image mounted at", ex.get("container", "")),
+                    ("Notes", "; ".join(str(n) for n in _l(ex.get("notes")) if n))]
+            return {"ran": False, "skipped": str(ex.get("reason", "")), "rows": _rows(rows)}
         duration = ""
         try:
             if ex.get("launch_time") and ex.get("end_time"):
                 duration = duration_text(float(ex["end_time"]) - float(ex["launch_time"]))
         except (TypeError, ValueError):
             duration = ""
-        rows = [("Method", ex.get("method", "")), ("Launcher", ex.get("launcher", "")),
+        rows = [("Method", ex.get("method", "")), ("Why this method", ex.get("method_reason", "")),
+                ("Entry file", ex.get("entry", "")), ("Disk image mounted at", ex.get("container", "")),
+                ("Launcher", ex.get("launcher", "")),
                 ("Command line", ex.get("command_line", "")), ("Working directory", ex.get("cwd", "")),
                 ("Root PID", ex.get("root_pid", "")), ("Launched", ex.get("launch_time_iso", "")),
                 ("Run window ended", ex.get("end_time_iso", "")), ("Run duration", duration),
-                ("Exit reason", ex.get("exit_reason", "")), ("Error", ex.get("error", ""))]
+                ("Exit reason", ex.get("exit_reason", "")),
+                ("Notes", "; ".join(str(n) for n in _l(ex.get("notes")) if n)), ("Error", ex.get("error", ""))]
         return {"ran": bool(ex.get("root_pid")), "skipped": "",
                 "rows": [(k, str(v)) for k, v in rows if v not in ("", None, 0)]}
 
@@ -207,10 +229,85 @@ class ReportView:
                 wanted = wanted and bool(self.enabled_reporters.get("csv_iocs.stix", True))
             if (self.output_dir / fname).exists() or wanted:
                 out.append({"label": label, "name": fname, "href": fname})
-        log = self.output_dir / "artifacts" / "logs" / "adapt.log"
-        if log.exists():
+        log_file = self.output_dir / "artifacts" / "logs" / "adapt.log"
+        if log_file.exists():
             out.append({"label": "Analysis log", "name": "artifacts/logs/adapt.log", "href": "artifacts/logs/adapt.log"})
         return out
+
+    # --------------------------------------------------- multi-file sample
+    def bundle(self) -> Optional[dict[str, Any]]:
+        """The files of a multi-file sample (``report.bundle`` + ``static.bundle``); ``None`` for a single file."""
+        if not hasattr(self, "_bundle_view"):
+            try:
+                self._bundle_view = self._build_bundle()
+            except Exception as exc:  # pragma: no cover - defensive: a damaged section must not break the page
+                log.warning("HTML report: the files of the multi-file sample could not be listed: %s", exc)
+                self._bundle_view = None
+        return self._bundle_view
+
+    def _build_bundle(self) -> Optional[dict[str, Any]]:
+        b = _d(to_plain(getattr(self.report, "bundle", None)))
+        if not b:
+            return None
+        static_bundle = _d(_d(self.report.static).get("bundle"))
+        members = {str(k).lower(): v for k, v in _d(static_bundle.get("members")).items()}
+        rules: dict[str, list[str]] = {}
+        for rule in self.report.rules:
+            rel = _d(getattr(rule, "extra", None)).get("bundle_file")
+            if rel:
+                rules.setdefault(str(rel).lower(), []).append(str(rule.rule_type or "rule"))
+        entry = str(b.get("entry") or "")
+        files = []
+        for f in _l(b.get("files")):
+            if not isinstance(f, dict):
+                continue
+            rel = str(f.get("path") or "")
+            is_entry = bool(f.get("is_entry")) or (bool(entry) and rel.lower() == entry.lower())
+            size = f.get("size")
+            member = None if is_entry else _member_view(members.get(rel.lower()))
+            if member is not None and rules.get(rel.lower()):
+                kinds = Counter(rules[rel.lower()])
+                member["rows"].append(("Rules", ", ".join(f"{n} {kind}" for kind, n in sorted(kinds.items()))))
+            files.append({
+                "path": rel, "file_type": str(f.get("file_type") or ""), "category": str(f.get("category") or ""),
+                "size_text": human_size(size) if size not in (None, "") else "",
+                "md5": str(f.get("md5") or ""), "sha1": str(f.get("sha1") or ""), "sha256": str(f.get("sha256") or ""),
+                "is_entry": is_entry, "hidden": bool(f.get("hidden")), "note": str(f.get("note") or ""),
+                "member": member,
+            })
+        files.sort(key=lambda row: not row["is_entry"])   # stable: the entry first, then the collected order
+        skipped = [{"path": str(s.get("path") or ""), "reason": str(s.get("reason") or "skipped")}
+                   for s in _l(b.get("skipped")) if isinstance(s, dict)]
+        count = _num(b.get("file_count")) or len(files)
+        source = str(b.get("source") or "folder")
+        confident = b.get("entry_confident", True) is not False
+        rows = [("Name", b.get("name", "")),
+                ("Given as", SOURCE_TITLES.get(source, source)),
+                ("Unpacked to" if source == "archive" else "Folder", b.get("root", "")),
+                ("Files", f"{count}" + (f" (+{len(skipped)} not included)" if skipped else "")),
+                ("Total size", _size_text(b.get("total_size"))),
+                ("Combined SHA-256", b.get("sha256", "")),
+                ("Entry file", entry + ("" if confident else " (uncertain - check that this is the file to start)")),
+                ("Why this file", b.get("entry_reason", ""))]
+        archive = _d(b.get("archive"))
+        archive_rows = []
+        if archive:
+            archive_rows = [("Archive", archive.get("name", "")), ("Path", archive.get("path", "")),
+                            ("Size", _size_text(archive.get("size"))), ("MD5", archive.get("md5", "")),
+                            ("SHA-1", archive.get("sha1", "")), ("SHA-256", archive.get("sha256", "")),
+                            ("Password", archive.get("password_used") or "none (not encrypted)"),
+                            ("Files unpacked", archive.get("files", ""))]
+        static_rows = []
+        if static_bundle:
+            plugins = ", ".join(str(p) for p in _l(static_bundle.get("plugins")))
+            static_rows = [("Files analysed", f"{_num(static_bundle.get('analysed'))} of "
+                                              f"{_num(static_bundle.get('files')) or count} (including the entry file)"),
+                           ("Plugins", plugins or "every static plugin"),
+                           ("Signatures", _yes_no(static_bundle.get("signatures")))]
+        return {"name": str(b.get("name") or ""), "entry": entry, "entry_confident": confident, "file_count": count,
+                "source": source, "launched": bool(self.execution().get("ran")), "rows": _rows(rows),
+                "archive_rows": _rows(archive_rows), "static_rows": _rows(static_rows), "files": files,
+                "skipped": skipped}
 
     # ------------------------------------------------------------ findings
     def findings(self) -> list:
@@ -453,6 +550,42 @@ def _num(value: Any) -> int:
         return int(float(value))
     except (TypeError, ValueError):
         return 0
+
+
+def _member_view(member: Any) -> Optional[dict[str, Any]]:
+    """The own static pass of one file of a multi-file sample (``static.bundle.members[rel]``), ``None`` if none."""
+    member = _d(member)
+    if not member:
+        return None
+    # severity made a number: the template's badge needs one (a finding without the key would break the section)
+    findings = sorted(({**f, "severity": _num(f.get("severity"))} for f in _l(member.get("findings"))
+                       if isinstance(f, dict)),
+                      key=lambda f: (-f["severity"], str(f.get("name") or f.get("id") or "")))
+    plugins = _d(member.get("plugins"))
+    signatures = _d(member.get("signatures"))
+    rows: list[tuple[str, Any]] = [("Plugins", ", ".join(f"{name} {status}" for name, status in plugins.items()))]
+    if signatures:
+        counts = Counter(str(status) for status in signatures.values())
+        text = f"{len(signatures)} checked (" + ", ".join(f"{n} {status}" for status, n in counts.most_common()) + ")"
+        failed = sorted(str(name) for name, status in signatures.items() if str(status) == "error")
+        rows.append(("Signatures", text + (" - failed: " + ", ".join(failed) if failed else "")))
+    pe = _d(member.get("pe"))
+    if pe:
+        rows.append(("PE", ("DLL" if pe.get("is_dll") else "executable")
+                     + (f", internal name {pe.get('dll_name')}" if pe.get("dll_name") else "")))
+        imports = [str(i) for i in _l(pe.get("imports"))]
+        if imports:
+            rows.append((f"Imports ({len(imports)})", ", ".join(imports[:60]) + (" ..." if len(imports) > 60 else "")))
+        if pe.get("exports"):
+            text = str(pe.get("exports"))
+            if pe.get("forwarded_exports"):
+                targets = ", ".join(str(t) for t in _l(pe.get("forward_targets")))
+                text += f" ({pe.get('forwarded_exports')} forwarded" + (f" to {targets}" if targets else "") + ")"
+            rows.append(("Exports", text))
+        signers = ", ".join(str(s) for s in _l(pe.get("signers")))
+        rows.append(("Signed", ("yes" + (f", by {signers}" if signers else "")) if pe.get("signed") else "no"))
+    return {"findings": findings, "iocs": _num(member.get("iocs")), "commands": _num(member.get("commands")),
+            "errors": _num(member.get("errors")), "rows": _rows(rows)}
 
 
 def verdict_class(verdict: Any) -> str:

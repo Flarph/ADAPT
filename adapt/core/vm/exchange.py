@@ -18,7 +18,9 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from adapt import __version__
-from adapt.core.models import now_iso
+from adapt.core.bundle import is_safe_rel
+from adapt.core.models import BundleFile, SampleBundle, now_iso
+from adapt.core.utils import is_link_entry, safe_filename
 
 JOB_FORMAT = "adapt-vm-job"
 JOB_VERSION = 1
@@ -38,6 +40,8 @@ BOOTSTRAP_LOG = "bootstrap.log"
 MAX_JOB_BYTES = 8 * 1024 * 1024
 MAX_STATUS_BYTES = 256 * 1024
 MAX_DONE_BYTES = 1024 * 1024
+#: most files of a multi-file sample a job may list (the collector stops far earlier with the default limits)
+MAX_BUNDLE_FILES = 5000
 
 #: guest states written to status.json / done.json
 STATE_STARTING = "starting"
@@ -274,7 +278,8 @@ def build_job(ctx, run_id: str, sysmon: Optional[dict] = None, shutdown_when_don
     s = ctx.sample
     env = getattr(ctx, "environment", None)
     identity = [str(getattr(env, attr, "") or "") for attr in ("username", "hostname")]
-    return {
+    bundle = getattr(ctx.report, "bundle", None)
+    job = {
         "format": JOB_FORMAT,
         "version": JOB_VERSION,
         "tool_version": __version__,
@@ -294,6 +299,66 @@ def build_job(ctx, run_id: str, sysmon: Optional[dict] = None, shutdown_when_don
         "sysmon": dict(sysmon or {}),
         "guest": dict(guest or {}),
     }
+    if bundle is not None:
+        job["bundle"] = bundle_job(bundle)
+        job["sample"]["file"] = f"{job['bundle']['root']}/{bundle.entry}"
+    return job
+
+
+# ---------------------------------------------------------------- multi-file samples
+_BUNDLE_FILE_FIELDS = ("path", "size", "md5", "sha1", "sha256", "file_type", "category", "extension", "is_entry",
+                       "hidden", "analysed", "note")
+
+
+def bundle_folder(bundle: SampleBundle) -> str:
+    """Folder below the exchange's ``sample`` folder that receives the files of a multi-file sample."""
+    return safe_filename(bundle.name or "sample", 60) or "sample"
+
+
+def bundle_job(bundle: SampleBundle) -> dict:
+    """The ``bundle`` entry of job.json: relative paths, types and hashes - no host path."""
+    return {
+        "name": bundle.name,
+        "root": f"{SAMPLE_DIR}/{bundle_folder(bundle)}",
+        "entry": bundle.entry,
+        "entry_reason": bundle.entry_reason,
+        "entry_confident": bool(bundle.entry_confident),
+        "source": bundle.source,
+        "sha256": bundle.sha256,
+        "total_size": bundle.total_size,
+        "files": [{key: getattr(f, key) for key in _BUNDLE_FILE_FIELDS} for f in bundle.files],
+    }
+
+
+def bundle_from_job(spec: dict, root: Path | str) -> SampleBundle:
+    """Rebuild the multi-file sample of a (validated) job in the guest; ``root`` holds its files there."""
+    def text(value: Any) -> str:
+        return clean_text(str(value)) if value is not None else ""
+
+    files = []
+    for raw in spec.get("files") or []:
+        try:
+            size = max(0, int(raw.get("size") or 0))
+        except (TypeError, ValueError, OverflowError):     # OverflowError: 1e400 / Infinity in the JSON
+            size = 0
+        files.append(BundleFile(
+            path=text(raw.get("path")).replace("\\", "/"), size=size, md5=text(raw.get("md5")),
+            sha1=text(raw.get("sha1")), sha256=text(raw.get("sha256")), file_type=text(raw.get("file_type")),
+            category=text(raw.get("category")) or "unknown", extension=text(raw.get("extension")),
+            is_entry=bool(raw.get("is_entry")), hidden=bool(raw.get("hidden")), analysed=bool(raw.get("analysed")),
+            note=text(raw.get("note"))))
+    try:
+        total = max(0, int(spec.get("total_size") or 0)) or sum(f.size for f in files)
+    except (TypeError, ValueError, OverflowError):
+        total = sum(f.size for f in files)
+    # validate_job accepts an entry that differs from its file's path in case or separators: use the file's own
+    # spelling, so that the entry is found by everything that compares paths exactly (e.g. stage_bundle)
+    entry = text(spec.get("entry")).replace("\\", "/")
+    entry = {f.path.lower(): f.path for f in files}.get(entry.lower(), entry)
+    return SampleBundle(name=text(spec.get("name")) or Path(str(root)).name, root=str(root),
+                        entry=entry, entry_reason=text(spec.get("entry_reason")),
+                        entry_confident=bool(spec.get("entry_confident", True)), files=files, file_count=len(files),
+                        total_size=total, sha256=text(spec.get("sha256")), source=text(spec.get("source")) or "folder")
 
 
 def validate_job(job: Any) -> dict:
@@ -315,28 +380,35 @@ def validate_job(job: Any) -> dict:
     for key in ("options", "config", "file_type", "sysmon", "guest"):
         if not isinstance(job.get(key, {}), dict):
             raise ExchangeError(f"job.json: '{key}' must be an object")
+    if job.get("bundle") is not None:
+        _validate_bundle(job["bundle"], rel)
     return job
 
 
+def _validate_bundle(bundle: Any, sample_rel: str) -> None:
+    if not isinstance(bundle, dict):
+        raise ExchangeError("job.json: 'bundle' must be an object")
+    root = str(bundle.get("root") or "").replace("\\", "/")
+    if not is_safe_rel(root):
+        raise ExchangeError("job.json: invalid folder of the multi-file sample")
+    files = bundle.get("files")
+    if not isinstance(files, list) or not files or len(files) > MAX_BUNDLE_FILES:
+        raise ExchangeError("job.json: invalid file list of the multi-file sample")
+    paths = set()
+    for item in files:
+        path = str(item.get("path") or "") if isinstance(item, dict) else ""
+        if not is_safe_rel(path):
+            raise ExchangeError("job.json: invalid file path in the multi-file sample")
+        paths.add(path.replace("\\", "/").lower())
+    entry = str(bundle.get("entry") or "").replace("\\", "/")
+    if entry.lower() not in paths or sample_rel.lower() != f"{root}/{entry}".lower():
+        raise ExchangeError("job.json: the entry file is not part of the multi-file sample")
+
+
+#: kept as module attributes for callers of the old private helper (moved to adapt.core.utils)
 _REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _NAME_SURROGATE = 0x20000000      # reparse tag bit of links: symbolic links, junctions, mount points
-
-
-def _is_link(entry: os.DirEntry) -> bool:
-    """Symbolic link, directory junction or another reparse point that refers to a different path.
-
-    Reparse points that are ordinary data (OneDrive placeholders, deduplicated or compressed files) are not links.
-    """
-    if entry.is_symlink():
-        return True
-    is_junction = getattr(entry, "is_junction", None)       # Python 3.12+
-    if is_junction is not None and is_junction():
-        return True
-    st = entry.stat(follow_symlinks=False)
-    if not getattr(st, "st_file_attributes", 0) & _REPARSE_POINT:
-        return False
-    tag = getattr(st, "st_reparse_tag", 0)
-    return not tag or bool(tag & _NAME_SURROGATE)
+_is_link = is_link_entry
 
 
 def folder_size(path: Path, limit_files: int = 200000) -> int:

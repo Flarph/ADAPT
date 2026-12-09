@@ -73,6 +73,10 @@ EXE_FILTER = "Programs (*.exe *.bat *.cmd);;All files (*)"
 #: friendly titles of the vm.mode values (same wording as the main window's "Run samples in" box)
 VM_MODE_TITLES = {"auto": "Disposable VM when available", "always": "Disposable VM only",
                   "never": "This machine (no disposable VM)"}
+#: values of bundle.folder_mode (what happens to a folder with several files that is added to the queue)
+FOLDER_MODES = ("ask", "bundle", "separate")
+FOLDER_MODE_TITLES = {"ask": "Ask every time", "bundle": "Analyse together as one sample",
+                      "separate": "Analyse each file separately"}
 
 PLUGIN_ROLE = Qt.ItemDataRole.UserRole
 
@@ -826,6 +830,8 @@ class SettingsDialog(QDialog):
                   description="Detection rule formats generated after each analysis.")
         layout.addWidget(analysis)
 
+        layout.addWidget(self._build_bundle_group())
+
         app = QGroupBox("Application")
         form = _form()
         app.setLayout(form)
@@ -861,6 +867,49 @@ class SettingsDialog(QDialog):
         except Exception:
             folder = paths.base_dir()
         open_local_path(folder if folder.exists() else folder.parent)
+
+    def _build_bundle_group(self) -> QGroupBox:
+        """Settings of multi-file samples (several dependent files analysed together as ONE sample)."""
+        group = QGroupBox("Multi-file samples")
+        form = _form()
+        group.setLayout(form)
+        known: set[str] = set()
+        editor = self._add(form, "bundle.folder_mode", "choice", label="Adding a folder", choices=FOLDER_MODES,
+                           description="What happens when a folder containing several files is added to the queue. "
+                                       "Together: the folder is ONE sample - its files are copied to the sandbox "
+                                       "together (keeping sub-folders), the entry file is started and every other "
+                                       "file is available to it (DLLs it loads, configuration and payload files). "
+                                       "Separately: every file is its own sample. Ask: decide each time.")
+        for i in range(editor.widget.count()):
+            title = FOLDER_MODE_TITLES.get(str(editor.widget.itemData(i)))
+            if title:
+                editor.widget.setItemText(i, title)
+        self._add(form, "bundle.expand_archives", "bool", label="Unpack ZIP archives",
+                  description="Treat a queued ZIP archive as a multi-file sample: unpack it into the staging folder "
+                              "and analyse its contents together (the archive itself is hashed as well).")
+        self._add(form, "bundle.archive_passwords", "list", label="Archive passwords", lines=3,
+                  placeholder="One password per line",
+                  description="Passwords tried, in order, for encrypted ZIP archives (malware archives commonly "
+                              "use 'infected').")
+        self._add(form, "bundle.max_files", "int", label="Max. files per sample", minimum=1, maximum=5000,
+                  description="Files beyond this number are left out of a multi-file sample (and listed as skipped).")
+        self._add(form, "bundle.max_total_mb", "int", label="Max. total size (MB)", minimum=1, maximum=65536,
+                  description="Upper limit for the combined size of the files of one multi-file sample.")
+        self._add(form, "bundle.max_depth", "int", label="Max. folder depth", minimum=1, maximum=64,
+                  description="Sub-folders deeper than this are left out of a multi-file sample.")
+        self._add(form, "bundle.max_static_members", "int", label="Files analysed individually", minimum=0,
+                  maximum=5000,
+                  description="How many of the other files (besides the entry file) get a static analysis of "
+                              "their own. Their findings, IOCs and commands are merged into the report.")
+        self._add(form, "bundle.member_static_plugins", "list", label="Plugins for the other files", lines=3,
+                  placeholder="Empty: every static plugin",
+                  description="Static plugins run on the other files of a multi-file sample (one plugin name per "
+                              "line). Leave empty to run every enabled static plugin.")
+        self._add(form, "bundle.member_signatures", "bool", label="Signatures for the other files",
+                  description="Also evaluate the signatures on the result of every other file.")
+        known.update(k for k in self.editors if k.startswith("bundle."))
+        self._add_extras(form, "bundle", known)
+        return group
 
     # ------------------------------------------------------------ dynamic
     def _build_dynamic(self) -> QWidget:
